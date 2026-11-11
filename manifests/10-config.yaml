@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-collection-service
+  namespace: research
+data:
+  PORT: "8080"
+  DB_SSLMODE: "disable"
+  KAFKA_BROKERS: "kafka.kafka.svc.internal.lan:9092"
+  KAFKA_SECURITY_PROTOCOL: "SASL_PLAINTEXT"
+  KAFKA_SASL_MECHANISM: "scram-sha-256"
+  SCHEDULER_POLL_MS: "30000"
+  HTTP_TIMEOUT_MS: "30000"
+  ARTIFACT_STAGING_PATH: "/var/lib/research-artifacts"
+  INLINE_MAX_BYTES: "262144"
