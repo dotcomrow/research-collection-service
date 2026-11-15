@@ -24,8 +24,8 @@ Frontier fetches can be tuned through the generic `research-policy` Drools
 container. The returned action plan controls review blocking, link expansion,
 priority, and revisit timing. The collection worker owns all resulting side
 effects and records each decision in `research.decisions`; a deterministic
-fallback remains active while KIE is disabled or unavailable. Keep
-`RESEARCH_RULES_ENABLED=false` until the KJAR is published and STARTED.
+fallback remains active when KIE is disabled or unavailable. The deployed
+configuration enables KIE now that `research-policy` is published and STARTED.
 
 Intervals accept seconds or values such as `15m`, `6h`, and `1d`. Cron
 expressions use the collection specification's timezone.
