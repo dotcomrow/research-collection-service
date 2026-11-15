@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+const booleanValue = z.string().default("false").transform((value) => value.toLowerCase() === "true");
 const schema = z.object({
   PORT: z.coerce.number().int().positive().default(8080),
   DB_HOST: z.string().min(1),
@@ -16,7 +17,12 @@ const schema = z.object({
   SCHEDULER_POLL_MS: z.coerce.number().int().min(5000).default(30000),
   HTTP_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30000),
   ARTIFACT_STAGING_PATH: z.string().min(1).default("/var/lib/research-artifacts"),
-  INLINE_MAX_BYTES: z.coerce.number().int().positive().default(262144)
+  INLINE_MAX_BYTES: z.coerce.number().int().positive().default(262144),
+  RESEARCH_RULES_ENABLED: booleanValue,
+  RESEARCH_RULES_BASE_URL: z.string().url().default("http://kie-server-auth-proxy.drools.svc.cluster.local:8080/kie-server/services/rest/server"),
+  RESEARCH_RULES_CONTAINER_ID: z.string().min(1).default("research-policy"),
+  RESEARCH_RULES_SESSION: z.string().min(1).default("research-policy-ksession"),
+  RESEARCH_RULES_TIMEOUT_MS: z.coerce.number().int().positive().default(5000)
 });
 
 const parsed = schema.parse(process.env);

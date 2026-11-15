@@ -13,3 +13,9 @@ data:
   HTTP_TIMEOUT_MS: "30000"
   ARTIFACT_STAGING_PATH: "/var/lib/research-artifacts"
   INLINE_MAX_BYTES: "262144"
+  # Enable only after the research-policy KJAR is published and STARTED in KIE Server.
+  RESEARCH_RULES_ENABLED: "false"
+  RESEARCH_RULES_BASE_URL: "http://kie-server-auth-proxy.drools.svc.cluster.local:8080/kie-server/services/rest/server"
+  RESEARCH_RULES_CONTAINER_ID: "research-policy"
+  RESEARCH_RULES_SESSION: "research-policy-ksession"
+  RESEARCH_RULES_TIMEOUT_MS: "5000"
