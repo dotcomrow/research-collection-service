@@ -49,9 +49,6 @@ spec:
             - { name: KAFKA_SASL_PASSWORD, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_PASSWORD } } }
           volumeMounts:
             - { name: artifact-staging, mountPath: /var/lib/research-artifacts }
-          resources:
-            requests: { cpu: 100m, memory: 192Mi }
-            limits: { cpu: "1", memory: 768Mi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
