@@ -20,7 +20,37 @@ function payloadText(item: CollectedItem): string {
   return item.bodyText ?? JSON.stringify(item.inlinePayload);
 }
 
-async function persistArtifact(workspaceId: string, projectId: string, runId: string, sourceConnectionId: string, item: CollectedItem) {
+function eventActor(event: ResearchEvent, fallback?: string | null): string {
+  const payloadActor = event.payload.requested_by;
+  const actor = event.actor_principal_id
+    ?? (typeof payloadActor === "string" ? payloadActor : null)
+    ?? fallback;
+  if (!actor) throw new Error("research event lacks actor_principal_id");
+  return actor;
+}
+
+async function recordAction(input: {
+  workspaceId: string;
+  projectId: string;
+  actorPrincipalId: string;
+  actionKey: string;
+  resourceType: string;
+  resourceId: string;
+  correlationId: string;
+  status: "requested" | "running" | "succeeded" | "partial" | "failed" | "cancelled";
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  await withWorkspace(input.workspaceId, (client) => client.query(
+    `INSERT INTO research.action_audit
+      (workspace_id, project_id, actor_principal_id, action_key, resource_type,
+       resource_id, correlation_id, status, metadata)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [input.workspaceId, input.projectId, input.actorPrincipalId, input.actionKey,
+     input.resourceType, input.resourceId, input.correlationId, input.status, input.metadata ?? {}]
+  ));
+}
+
+async function persistArtifact(workspaceId: string, projectId: string, runId: string, sourceConnectionId: string, actorPrincipalId: string, item: CollectedItem) {
   const content = payloadText(item);
   const digest = sha256(content);
   const bytes = Buffer.byteLength(content);
@@ -46,12 +76,13 @@ async function persistArtifact(workspaceId: string, projectId: string, runId: st
       `INSERT INTO research.artifacts
         (workspace_id, project_id, collection_run_id, source_connection_id, artifact_type,
          source_external_id, canonical_url, title, media_type, published_at, content_sha256,
-         content_bytes, body_text, inline_payload, object_uri, storage_profile, source_metadata)
-       VALUES ($1, $2, $3, $4, 'source-document', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         content_bytes, body_text, inline_payload, object_uri, storage_profile, source_metadata, attributed_to)
+       VALUES ($1, $2, $3, $4, 'source-document', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
        ON CONFLICT (source_connection_id, source_external_id) WHERE source_external_id IS NOT NULL
        DO NOTHING RETURNING id, captured_at`,
       [workspaceId, projectId, runId, sourceConnectionId, externalId, item.canonicalUrl, item.title,
-       item.mediaType, item.publishedAt, digest, bytes, bodyText, inlinePayload, objectUri, storageProfile, item.sourceMetadata]);
+       item.mediaType, item.publishedAt, digest, bytes, bodyText, inlinePayload, objectUri, storageProfile, item.sourceMetadata,
+       actorPrincipalId]);
     return result.rows[0] as { id: string; captured_at: string } | undefined;
   });
 }
@@ -165,7 +196,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
 
   const loaded = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
-      `SELECT cs.id, cs.project_id, sc.id AS source_connection_id, sc.source_type_key,
+      `SELECT cs.id, cs.project_id, cs.created_by, sc.id AS source_connection_id, sc.source_type_key,
               sc.configuration AS connection_configuration, sq.query_text, sq.query_definition,
               istep.id AS investigation_step_id,
               rpt.program_id, rpt.program_source_id, rp.discovery_policy, rp.revisit_policy
@@ -178,7 +209,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
        LEFT JOIN research.research_programs rp ON rp.id = rpt.program_id
        WHERE cs.id = $1 AND cs.project_id = $2 AND cs.status = 'active'`, [specId, projectId]);
     return result.rows[0] as {
-      id: string; project_id: string; source_connection_id: string; source_type_key: string;
+      id: string; project_id: string; created_by: string | null; source_connection_id: string; source_type_key: string;
       connection_configuration: Record<string, unknown>; query_text: string | null; query_definition: Record<string, unknown>;
       investigation_step_id: string | null;
       program_id: string | null; program_source_id: string | null;
@@ -186,18 +217,21 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
     } | undefined;
   });
   if (!loaded) throw new Error("collection specification is unavailable in this workspace");
+  const actorPrincipalId = eventActor(event, loaded.created_by);
 
   const runId = randomUUID();
   const created = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
       `INSERT INTO research.collection_runs
-        (id, collection_spec_id, workspace_id, project_id, idempotency_key, status, started_at, correlation_id)
-       VALUES ($1, $2, $3, $4, $5, 'running', now(), $6)
+        (id, collection_spec_id, workspace_id, project_id, idempotency_key, status, started_at, correlation_id, requested_by)
+       VALUES ($1, $2, $3, $4, $5, 'running', now(), $6, $7)
        ON CONFLICT (collection_spec_id, idempotency_key) DO NOTHING RETURNING id`,
-      [runId, specId, workspaceId, projectId, event.idempotency_key, event.correlation_id]);
+      [runId, specId, workspaceId, projectId, event.idempotency_key, event.correlation_id, actorPrincipalId]);
     return result.rowCount === 1;
   });
   if (!created) return;
+  await recordAction({ workspaceId, projectId, actorPrincipalId, actionKey: "collection_run.execute",
+    resourceType: "collection_run", resourceId: runId, correlationId: event.correlation_id, status: "running" });
   await updateInvestigationStep(workspaceId, loaded.investigation_step_id, "running");
 
   try {
@@ -209,7 +243,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
     });
     let createdCount = 0;
     for (const item of items) {
-      const artifact = await persistArtifact(workspaceId, projectId, runId, loaded.source_connection_id, item);
+      const artifact = await persistArtifact(workspaceId, projectId, runId, loaded.source_connection_id, actorPrincipalId, item);
       await recordProgramDiscovery({
         workspaceId, projectId, collectionSpecId: loaded.id, sourceConnectionId: loaded.source_connection_id,
         program: loaded, item
@@ -221,6 +255,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
         eventType: "research.artifact.ingested",
         workspaceId,
         projectId,
+        actorPrincipalId,
         correlationId: event.correlation_id,
         causationId: event.event_id,
         idempotencyKey: `artifact:${artifact.id}`,
@@ -235,10 +270,13 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
       artifacts_created: createdCount,
       collection_run_id: runId
     });
+    await recordAction({ workspaceId, projectId, actorPrincipalId, actionKey: "collection_run.execute",
+      resourceType: "collection_run", resourceId: runId, correlationId: event.correlation_id, status: "succeeded",
+      metadata: { records_seen: items.length, artifacts_created: createdCount } });
     await publishEvent({
       topic: "research.collection.events.v1",
       eventType: "research.collection.succeeded",
-      workspaceId, projectId, correlationId: event.correlation_id, causationId: event.event_id,
+      workspaceId, projectId, actorPrincipalId, correlationId: event.correlation_id, causationId: event.event_id,
       idempotencyKey: `collection:${runId}:succeeded`, payload: { collection_run_id: runId, records_seen: items.length, artifacts_created: createdCount }
     });
   } catch (error) {
@@ -247,9 +285,12 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
       "UPDATE research.collection_runs SET status = 'failed', finished_at = now(), errors_count = 1, error_summary = $2 WHERE id = $1",
       [runId, message.slice(0, 4000)]));
     await updateInvestigationStep(workspaceId, loaded.investigation_step_id, "failed", {}, message.slice(0, 4000));
+    await recordAction({ workspaceId, projectId, actorPrincipalId, actionKey: "collection_run.execute",
+      resourceType: "collection_run", resourceId: runId, correlationId: event.correlation_id, status: "failed",
+      metadata: { error: message.slice(0, 1000) } });
     await publishEvent({
       topic: "research.collection.events.v1", eventType: "research.collection.failed",
-      workspaceId, projectId, correlationId: event.correlation_id, causationId: event.event_id,
+      workspaceId, projectId, actorPrincipalId, correlationId: event.correlation_id, causationId: event.event_id,
       idempotencyKey: `collection:${runId}:failed`, payload: { collection_run_id: runId, error: message.slice(0, 1000) }
     });
     throw error;
@@ -259,7 +300,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
 async function scheduleWorkspace(workspaceId: string): Promise<void> {
   const due = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
-      `SELECT cs.id, cs.project_id, cs.schedule_type, cs.schedule_expression, cs.schedule_timezone
+      `SELECT cs.id, cs.project_id, cs.created_by, cs.schedule_type, cs.schedule_expression, cs.schedule_timezone
        FROM research.collection_specs cs
        WHERE cs.status = 'active' AND cs.schedule_type <> 'manual'
          AND (cs.next_run_at IS NULL OR cs.next_run_at <= now())
@@ -273,10 +314,15 @@ async function scheduleWorkspace(workspaceId: string): Promise<void> {
     return claimed;
   });
   for (const spec of due) {
+    if (typeof spec.created_by !== "string" || !spec.created_by) {
+      console.warn(`[research-collection-service] scheduled specification ${spec.id} has no creating principal`);
+      continue;
+    }
     const requestId = randomUUID();
     await publishEvent({
       topic: "research.collection.commands.v1", eventType: "research.collection.requested",
-      workspaceId, projectId: spec.project_id, correlationId: requestId, causationId: requestId,
+      workspaceId, projectId: spec.project_id, actorPrincipalId: spec.created_by,
+      correlationId: requestId, causationId: requestId,
       idempotencyKey: `schedule:${spec.id}:${requestId}`, payload: { collection_spec_id: spec.id, scheduled: true }
     });
   }
@@ -298,6 +344,7 @@ type FrontierWork = {
   budget: Record<string, unknown>;
   source_type_key: string;
   status: string;
+  actor_principal_id: string;
 };
 
 async function claimFrontier(workspaceId: string): Promise<FrontierWork[]> {
@@ -306,6 +353,7 @@ async function claimFrontier(workspaceId: string): Promise<FrontierWork[]> {
       `SELECT f.id, f.project_id, f.program_id, f.program_source_id,
               f.collection_spec_id, f.source_connection_id, f.canonical_url,
               f.depth, f.attempts, f.priority, f.status, p.discovery_policy, p.revisit_policy, p.budget,
+              p.created_by AS actor_principal_id,
               coalesce(ps.source_type_key, 'public-web') AS source_type_key
        FROM research.discovery_frontier f
        JOIN research.research_programs p ON p.id = f.program_id
@@ -338,6 +386,7 @@ async function claimFrontier(workspaceId: string): Promise<FrontierWork[]> {
 }
 
 async function processFrontierItem(workspaceId: string, item: FrontierWork): Promise<void> {
+  if (!item.actor_principal_id) throw new Error(`research program ${item.program_id} has no creating principal`);
   const policyInput = {
     decisionPoint: "discovery-frontier",
     sourceType: item.source_type_key,
@@ -373,10 +422,10 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
   const inserted = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
       `INSERT INTO research.collection_runs
-        (id, collection_spec_id, workspace_id, project_id, idempotency_key, status, started_at, correlation_id)
-       VALUES ($1,$2,$3,$4,$5,'running',now(),$6)
+        (id, collection_spec_id, workspace_id, project_id, idempotency_key, status, started_at, correlation_id, requested_by)
+       VALUES ($1,$2,$3,$4,$5,'running',now(),$6,$7)
        ON CONFLICT (collection_spec_id, idempotency_key) DO NOTHING RETURNING id`,
-      [runId, item.collection_spec_id, workspaceId, item.project_id, idempotencyKey, correlationId]);
+      [runId, item.collection_spec_id, workspaceId, item.project_id, idempotencyKey, correlationId, item.actor_principal_id]);
     return result.rowCount === 1;
   });
   if (!inserted) {
@@ -386,6 +435,9 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
        WHERE id = $1`, [item.id]));
     return;
   }
+  await recordAction({ workspaceId, projectId: item.project_id, actorPrincipalId: item.actor_principal_id,
+    actionKey: "discovery_frontier.collect", resourceType: "collection_run", resourceId: runId,
+    correlationId, status: "running", metadata: { frontier_id: item.id, program_id: item.program_id } });
   try {
     const collected = await collect({
       sourceTypeKey: "public-web",
@@ -395,7 +447,7 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
     });
     let createdCount = 0;
     for (const source of collected) {
-      const artifact = await persistArtifact(workspaceId, item.project_id, runId, item.source_connection_id, source);
+      const artifact = await persistArtifact(workspaceId, item.project_id, runId, item.source_connection_id, item.actor_principal_id, source);
       await recordProgramDiscovery({
         workspaceId, projectId: item.project_id, collectionSpecId: item.collection_spec_id,
         sourceConnectionId: item.source_connection_id,
@@ -408,7 +460,8 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
       createdCount += 1;
       await publishEvent({
         topic: "research.artifact.ingested.v1", eventType: "research.artifact.ingested",
-        workspaceId, projectId: item.project_id, correlationId, causationId: correlationId,
+        workspaceId, projectId: item.project_id, actorPrincipalId: item.actor_principal_id,
+        correlationId, causationId: correlationId,
         idempotencyKey: `artifact:${artifact.id}`,
         payload: { artifact_id: artifact.id, collection_run_id: runId, source_type_key: "public-web", frontier_id: item.id }
       });
@@ -427,6 +480,9 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
            next_fetch_at = $2, lease_owner = NULL, lease_expires_at = NULL,
            error_summary = NULL, updated_at = now() WHERE id = $1`, [item.id, nextFetch, policy.decision.priority]);
     });
+    await recordAction({ workspaceId, projectId: item.project_id, actorPrincipalId: item.actor_principal_id,
+      actionKey: "discovery_frontier.collect", resourceType: "collection_run", resourceId: runId,
+      correlationId, status: "succeeded", metadata: { frontier_id: item.id, artifacts_created: createdCount } });
   } catch (error) {
     const message = error instanceof Error ? error.message : "frontier fetch failed";
     const retryDelayMs = Math.min(86_400_000, 60_000 * (2 ** Math.min(item.attempts, 10)));
@@ -440,6 +496,9 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
            error_summary = $3, updated_at = now() WHERE id = $1`,
         [item.id, new Date(Date.now() + retryDelayMs), message.slice(0, 4000)]);
     });
+    await recordAction({ workspaceId, projectId: item.project_id, actorPrincipalId: item.actor_principal_id,
+      actionKey: "discovery_frontier.collect", resourceType: "collection_run", resourceId: runId,
+      correlationId, status: "failed", metadata: { frontier_id: item.id, error: message.slice(0, 1000) } });
   }
 }
 

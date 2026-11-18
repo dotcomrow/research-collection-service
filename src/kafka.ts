@@ -23,6 +23,7 @@ export type ResearchEvent = {
   schema_version: string;
   workspace_id: string;
   project_id: string | null;
+  actor_principal_id?: string | null;
   correlation_id: string;
   causation_id: string | null;
   idempotency_key: string;
@@ -34,6 +35,7 @@ export async function publishEvent(input: {
   eventType: string;
   workspaceId: string;
   projectId: string;
+  actorPrincipalId: string;
   correlationId: string;
   causationId: string;
   idempotencyKey: string;
@@ -42,10 +44,11 @@ export async function publishEvent(input: {
   const event = {
     event_id: randomUUID(),
     event_type: input.eventType,
-    schema_version: "1.0.0",
+    schema_version: "1.1.0",
     occurred_at: new Date().toISOString(),
     workspace_id: input.workspaceId,
     project_id: input.projectId,
+    actor_principal_id: input.actorPrincipalId,
     domain_pack_key: "core",
     domain_pack_version: "1.0.0",
     correlation_id: input.correlationId,
