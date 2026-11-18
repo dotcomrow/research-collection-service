@@ -23,7 +23,7 @@ spec:
       labels: { app.kubernetes.io/name: research-collection-service }
       annotations:
         linkerd.io/inject: "enabled"
-        platform.suncoast.systems/image-revision: "initial"
+        platform.suncoast.systems/image-revision: "7f11d500e571a85a1c772ca6b7afc29170a56d76"
     spec:
       serviceAccountName: research-collection-service
       securityContext:
