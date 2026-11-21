@@ -1,5 +1,5 @@
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
 import { Agent, fetch, type Headers } from "undici";
 import { config } from "./config.js";
 
@@ -50,12 +50,22 @@ export async function assertPublicUrl(value: string): Promise<{ url: URL; addres
 
 type PublicResponse = { url: string; status: number; headers: Headers; text: string };
 
+export function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
+  return (_hostname, options, callback) => {
+    if (options.all) {
+      callback(null, [{ address, family }]);
+      return;
+    }
+    callback(null, address, family);
+  };
+}
+
 async function fetchPublic(value: string, redirects = 0): Promise<PublicResponse> {
   if (redirects > 3) throw new Error("source redirected too many times");
   const resolved = await assertPublicUrl(value);
   const dispatcher = new Agent({
     connect: {
-      lookup: (_hostname, _options, callback) => callback(null, resolved.address, resolved.family)
+      lookup: pinnedLookup(resolved.address, resolved.family)
     }
   });
   try {

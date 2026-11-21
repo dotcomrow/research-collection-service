@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { collect, discoverLinks, type CollectedItem } from "./connectors.js";
+import { processCollectionMessage } from "./consumer.js";
 import { config } from "./config.js";
 import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
@@ -546,11 +547,7 @@ async function main(): Promise<void> {
   kafkaReady = true;
   void schedulerLoop();
   await consumer.run({
-    eachMessage: async ({ message }) => {
-      if (!message.value) return;
-      const event = JSON.parse(message.value.toString("utf8")) as ResearchEvent;
-      await handleCollection(event);
-    }
+    eachMessage: async ({ message }) => processCollectionMessage(message.value, handleCollection)
   });
 }
 

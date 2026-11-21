@@ -6,11 +6,20 @@ process.env.DB_USER = "test";
 process.env.DB_PASSWORD = "test";
 process.env.KAFKA_BROKERS = "localhost:9092";
 
-const { assertPublicUrl, discoverLinks, parseAppleSearchPayload, parseAppleReviewPayload, parseHackerNewsPayload } = await import("../src/connectors.js");
+const { assertPublicUrl, discoverLinks, parseAppleSearchPayload, parseAppleReviewPayload, parseHackerNewsPayload, pinnedLookup } = await import("../src/connectors.js");
 
 test("HTTP connector rejects loopback and URL credentials", async () => {
   await assert.rejects(() => assertPublicUrl("http://127.0.0.1/private"), /private, loopback/);
   await assert.rejects(() => assertPublicUrl("https://user:password@example.com/"), /credentials/);
+});
+
+test("pinned DNS lookup supports Node's all-address callback mode", async () => {
+  const lookup = pinnedLookup("203.0.113.10", 4);
+  await new Promise<void>((resolve, reject) => lookup("example.com", { all: true }, (error, addresses) => {
+    if (error) return reject(error);
+    assert.deepEqual(addresses, [{ address: "203.0.113.10", family: 4 }]);
+    resolve();
+  }));
 });
 
 test("Apple catalog results retain pricing, ratings, and product identity", () => {
