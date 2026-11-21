@@ -12,7 +12,7 @@ metadata:
   annotations:
     reloader.stakater.com/auto: "true"
 spec:
-  replicas: 1
+  replicas: 0
   # The artifact staging PVC is ReadWriteOnce. Recreate releases the old pod's
   # volume before starting the replacement and prevents rollout multi-attach.
   strategy:
