@@ -8,13 +8,73 @@ import { config } from "./config.js";
 import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { intervalMilliseconds, nextRunAt } from "./schedule.js";
-import { evaluateResearchPolicy } from "./rules.js";
+import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
 
 let kafkaReady = false;
 let shuttingDown = false;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function numeric(value: unknown, fallback = 0): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+async function loadProjectPolicyRules(workspaceId: string, projectId: string): Promise<ProjectPolicyRule[]> {
+  return withWorkspace(workspaceId, async (client) => {
+    const result = await client.query<{
+      rule_key: string;
+      version: number;
+      decision_point: string;
+      conditions: unknown;
+      actions: unknown;
+    }>(
+      `SELECT rule_key, version, decision_point, conditions, actions
+       FROM research.project_policy_rules
+       WHERE project_id = $1 AND status = 'active'
+       ORDER BY sort_order, rule_key`, [projectId]
+    );
+    return result.rows.map((row) => {
+      const conditions = record(row.conditions);
+      const actions = record(row.actions);
+      const maximumRating = conditions.maximum_rating;
+      const minimumConfidence = actions.minimum_confidence;
+      const useAiSummary = actions.use_ai_summary;
+      return {
+        ruleKey: row.rule_key,
+        version: Number(row.version),
+        decisionPoint: row.decision_point,
+        minimumComplaints: numeric(conditions.minimum_complaints),
+        minimumFeatureRequests: numeric(conditions.minimum_feature_requests),
+        minimumStrengths: numeric(conditions.minimum_strengths),
+        minimumDistinctSources: numeric(conditions.minimum_distinct_sources),
+        minimumRatingCount: numeric(conditions.minimum_rating_count),
+        maximumRating: maximumRating === null || maximumRating === undefined ? null : numeric(maximumRating),
+        minimumEngagementScore: numeric(conditions.minimum_engagement_score),
+        sourceTypes: Array.isArray(conditions.source_types)
+          ? conditions.source_types.filter((value): value is string => typeof value === "string")
+          : [],
+        baseScore: numeric(actions.base_score),
+        complaintWeight: numeric(actions.complaint_weight),
+        featureRequestWeight: numeric(actions.feature_request_weight),
+        sourceWeight: numeric(actions.source_weight),
+        strengthWeight: numeric(actions.strength_weight),
+        maximumScoreContribution: numeric(actions.maximum_score_contribution, 100),
+        priority: numeric(actions.priority, 100),
+        revisitHours: numeric(actions.revisit_hours, 168),
+        minimumConfidence: minimumConfidence === null || minimumConfidence === undefined ? null : numeric(minimumConfidence),
+        useAiSummary: typeof useAiSummary === "boolean" ? useAiSummary : null,
+        promoteImmediately: actions.promote_immediately === true,
+        reason: typeof actions.reason === "string" ? actions.reason : row.rule_key
+      };
+    });
+  });
 }
 
 function payloadText(item: CollectedItem): string {
@@ -398,7 +458,8 @@ async function processFrontierItem(workspaceId: string, item: FrontierWork): Pro
     aiAvailable: false,
     embeddingAvailable: false
   };
-  const policy = await evaluateResearchPolicy(policyInput);
+  const projectPolicyRules = await loadProjectPolicyRules(workspaceId, item.project_id);
+  const policy = await evaluateResearchPolicy(policyInput, projectPolicyRules);
   await withWorkspace(workspaceId, (client) => client.query(
     `INSERT INTO research.decisions
       (workspace_id, project_id, decision_type, status, rationale, decided_by, metadata)

@@ -22,10 +22,13 @@ stop controls are honored without discarding previously discovered URLs.
 
 Frontier fetches can be tuned through the generic `research-policy` Drools
 container. The returned action plan controls review blocking, link expansion,
-priority, and revisit timing. The collection worker owns all resulting side
-effects and records each decision in `research.decisions`; a deterministic
-fallback remains active when KIE is disabled or unavailable. The deployed
-configuration enables KIE now that `research-policy` is published and STARTED.
+priority, and revisit timing. Before each decision, the worker loads the active,
+versioned rules for the project from `research.project_policy_rules` in Oracle
+PostgreSQL and passes them to KIE as facts. The collection worker owns all
+resulting side effects and records each decision in `research.decisions`; a
+deterministic fallback applies the same project rules when KIE is disabled or
+unavailable. The deployed configuration enables KIE now that `research-policy`
+is published and STARTED.
 
 Intervals accept seconds or values such as `15m`, `6h`, and `1d`. Cron
 expressions use the collection specification's timezone.
