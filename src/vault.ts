@@ -12,8 +12,8 @@ type VaultSecretResponse = {
 let cachedToken: { value: string; expiresAt: number } | null = null;
 
 function flatSecretName(reference: string): string {
-  if (!/^secret\/research-api-[A-Za-z0-9_-]+$/.test(reference)) {
-    throw new Error("credential reference must be a flat secret/research-api-<name> path");
+  if (!/^secret\/(?:research-api|research-source)-[A-Za-z0-9_-]+$/.test(reference)) {
+    throw new Error("credential reference must be a flat secret/research-api-<name> or secret/research-source-<name> path");
   }
   return reference.slice("secret/".length);
 }

@@ -5,7 +5,7 @@ platform. It turns collection specifications into immutable artifacts and
 publishes artifact events for downstream processing.
 
 Initial connector implementations support `manual-note`, `public-web`,
-`public-api`, `rss-atom`, `apple-app-store`, and `hacker-news`. The Apple
+`public-api`, `public-video`, `rss-atom`, `apple-app-store`, and `hacker-news`. The Apple
 connector emits independent product listings and recent review artifacts with
 pricing, ratings, counts, versions, and product identity metadata. The Hacker
 News connector emits independent stories and comments with engagement metadata.
@@ -37,17 +37,23 @@ expressions use the collection specification's timezone.
 
 The `public-api` connector supports REST and GraphQL, GET/POST/PUT/PATCH,
 public headers and query parameters, JSON request bodies or GraphQL variables,
-dot-path response mapping, optional basic JSON Schema validation, and bounded
+JSON, XML, or plain-text responses, dot-path response mapping for structured
+responses, optional basic JSON Schema validation, and bounded
 page, offset, or cursor pagination. Runs are limited to 20 pages of 500 records
 per page, 10 MiB per HTTP response, 25 MiB of response data per run, and may
 pause up to 10 seconds between pages.
 
+Web tasks use the same Vault-backed bearer, API-key, basic, and OAuth client
+credentials. Video tasks can preserve a supplied transcript, fetch a transcript
+document, call a URL-capable transcription API, or defer a direct media file to
+the user's OpenWebUI speech-to-text service.
+
 Bearer tokens, API keys, and basic-auth passwords are read only at execution
-time. A task stores a reference such as `secret/research-api-example-token`;
+time. A task stores a reference such as `secret/research-source-example-token`;
 the referenced Vault secret must be flat and contain exactly one key named
 `value`. Never put `Authorization`, cookies, API keys, or passwords in the
 public-header configuration. The service account reads only matching
-`secret/research-api-*` values through Kubernetes authentication.
+`secret/research-api-*` and `secret/research-source-*` values through Kubernetes authentication.
 
 ```sh
 cp .env.example .env

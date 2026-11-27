@@ -6,7 +6,7 @@ process.env.DB_USER = "test";
 process.env.DB_PASSWORD = "test";
 process.env.KAFKA_BROKERS = "localhost:9092";
 
-const { assertPublicUrl, discoverLinks, mapPublicApiRecords, parseAppleSearchPayload, parseAppleReviewPayload, parseHackerNewsPayload, pinnedLookup, validateJsonSchema, valueAtPath } = await import("../src/connectors.js");
+const { assertPublicUrl, discoverLinks, mapPublicApiRecords, parseAppleSearchPayload, parseAppleReviewPayload, parseHackerNewsPayload, parseSourceResponse, pinnedLookup, validateJsonSchema, valueAtPath } = await import("../src/connectors.js");
 
 test("HTTP connector rejects loopback and URL credentials", async () => {
   await assert.rejects(() => assertPublicUrl("http://127.0.0.1/private"), /private, loopback/);
@@ -81,4 +81,18 @@ test("public API schema validation reports missing required fields", () => {
     type: "object", required: ["id"], properties: { id: { type: "string" } },
   }), /response\.id is required/);
   assert.equal(valueAtPath({ data: { items: [{ id: 4 }] } }, "data.items.0.id"), 4);
+});
+
+test("public API responses support XML mapping and plain text", () => {
+  const xml = parseSourceResponse("<response><records><record><id>7</id><title>XML evidence</title><body>Requested export.</body></record></records></response>", "xml", "application/xml");
+  assert.equal(xml.format, "xml");
+  const items = mapPublicApiRecords(xml.value, {
+    response: { records_path: "response.records.record", id_path: "id", title_path: "title", content_path: "body" },
+  }, "https://api.example.com/xml");
+  assert.equal(items[0]?.externalId, "7");
+  assert.equal(items[0]?.bodyText, "Requested export.");
+
+  const plain = parseSourceResponse("unstructured research response", "auto", "text/plain; charset=utf-8");
+  assert.equal(plain.format, "text");
+  assert.equal(plain.value, "unstructured research response");
 });

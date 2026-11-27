@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
 import { Agent, fetch, type Headers } from "undici";
+import { XMLParser } from "fast-xml-parser";
 import { config } from "./config.js";
 
 export type CollectionContext = {
@@ -216,6 +217,34 @@ export function mapPublicApiRecords(payload: unknown, queryDefinition: Record<st
   });
 }
 
+const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@_", textNodeName: "#text", trimValues: true });
+
+export function parseSourceResponse(textValue: string, requestedFormat: unknown, contentType = ""): { format: "json" | "xml" | "text"; value: unknown } {
+  const requested = ["json", "xml", "text"].includes(String(requestedFormat)) ? String(requestedFormat) : "auto";
+  const normalizedType = contentType.toLowerCase();
+  const format = requested !== "auto" ? requested
+    : normalizedType.includes("json") ? "json"
+      : normalizedType.includes("xml") || normalizedType.includes("rss") || normalizedType.includes("atom") ? "xml"
+        : "text";
+  if (format === "json") return { format, value: JSON.parse(textValue) };
+  if (format === "xml") return { format, value: xmlParser.parse(textValue) as unknown };
+  return { format: "text", value: textValue };
+}
+
+function textResponseItem(textValue: string, endpoint: string, mediaType = "text/plain"): CollectedItem {
+  const externalId = createHash("sha256").update(`${endpoint}\n${textValue}`).digest("hex");
+  return {
+    externalId,
+    canonicalUrl: endpoint,
+    title: `Text response from ${new URL(endpoint).hostname}`,
+    mediaType,
+    bodyText: textValue,
+    inlinePayload: null,
+    sourceMetadata: { provider: "public-api", endpoint, response_format: "text" },
+    publishedAt: null,
+  };
+}
+
 function requestAuthentication(context: CollectionContext, url: URL, headers: Record<string, string>, oauthToken: string | null): void {
   const auth = object(context.connectionConfiguration.auth);
   const type = typeof auth.type === "string" ? auth.type : "none";
@@ -225,14 +254,14 @@ function requestAuthentication(context: CollectionContext, url: URL, headers: Re
     headers.authorization = `Bearer ${oauthToken}`;
     return;
   }
-  if (!context.credentialValue) throw new Error(`public API ${type} authentication requires a Vault credential`);
+  if (!context.credentialValue) throw new Error(`${type} authentication requires a Vault credential`);
   if (type === "bearer") {
     headers.authorization = `Bearer ${context.credentialValue}`;
     return;
   }
   if (type === "basic") {
     const username = typeof auth.username === "string" ? auth.username : "";
-    if (!username) throw new Error("basic API authentication requires a username");
+    if (!username) throw new Error("basic authentication requires a username");
     headers.authorization = `Basic ${Buffer.from(`${username}:${context.credentialValue}`).toString("base64")}`;
     return;
   }
@@ -243,7 +272,7 @@ function requestAuthentication(context: CollectionContext, url: URL, headers: Re
     else headers[name] = context.credentialValue;
     return;
   }
-  throw new Error(`unsupported public API authentication type ${type}`);
+  throw new Error(`unsupported authentication type ${type}`);
 }
 
 async function oauthClientCredentialsToken(context: CollectionContext): Promise<string | null> {
@@ -281,6 +310,7 @@ async function collectPublicApi(context: CollectionContext): Promise<CollectedIt
   const endpoint = typeof configuration.endpoint === "string" ? configuration.endpoint : context.queryText;
   if (!endpoint) throw new Error("public API source requires configuration.endpoint");
   const protocol = configuration.protocol === "graphql" ? "graphql" : "rest";
+  const responseFormat = protocol === "graphql" ? "json" : String(configuration.response_format ?? "auto");
   const method = protocol === "graphql" ? "POST" : String(configuration.method ?? "GET").toUpperCase();
   if (!(["GET", "POST", "PUT", "PATCH"] as string[]).includes(method)) throw new Error(`unsupported public API method ${method}`);
   const baseHeaders = stringMap(configuration.headers, "headers");
@@ -300,7 +330,11 @@ async function collectPublicApi(context: CollectionContext): Promise<CollectedIt
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
     const url = new URL(endpoint);
     for (const [key, value] of Object.entries(queryParameters)) url.searchParams.set(key, value);
-    const headers: Record<string, string> = { accept: "application/json", ...baseHeaders };
+    const accepted = responseFormat === "xml" ? "application/xml, text/xml;q=0.9"
+      : responseFormat === "text" ? "text/plain, text/*;q=0.9"
+        : responseFormat === "auto" ? "application/json, application/xml;q=0.9, text/plain;q=0.8, */*;q=0.5"
+          : "application/json";
+    const headers: Record<string, string> = { accept: accepted, ...baseHeaders };
     requestAuthentication(context, url, headers, oauthToken);
     const pageParameter = typeof pagination.page_parameter === "string" ? pagination.page_parameter : paginationType === "offset" ? "offset" : "page";
     const sizeParameter = typeof pagination.page_size_parameter === "string" ? pagination.page_size_parameter : "limit";
@@ -328,10 +362,17 @@ async function collectPublicApi(context: CollectionContext): Promise<CollectedIt
     const response = await fetchPublic(url.toString(), { method, headers, body });
     responseBytes += response.bytes;
     if (responseBytes > config.HTTP_MAX_RUN_BYTES) throw new Error(`public API run exceeds ${config.HTTP_MAX_RUN_BYTES} response bytes`);
-    const payload = JSON.parse(response.text) as unknown;
+    const parsed = parseSourceResponse(response.text, responseFormat, response.headers.get("content-type") ?? "");
+    const payload = parsed.value;
     const graphQlErrors = protocol === "graphql" ? object(payload).errors : undefined;
     if (Array.isArray(graphQlErrors) && graphQlErrors.length > 0) throw new Error("GraphQL API returned errors");
-    const pageItems = mapPublicApiRecords(payload, context.queryDefinition, endpoint);
+    const pageItems = parsed.format === "text"
+      ? [textResponseItem(response.text, endpoint, response.headers.get("content-type")?.split(";", 1)[0] || "text/plain")]
+      : mapPublicApiRecords(payload, context.queryDefinition, endpoint).map((item) => ({
+        ...item,
+        mediaType: parsed.format === "xml" ? "application/xml" : item.mediaType,
+        sourceMetadata: { ...item.sourceMetadata, response_format: parsed.format },
+      }));
     items.push(...pageItems);
     if (paginationType === "none") break;
     if (paginationType === "cursor") {
@@ -350,8 +391,15 @@ async function collectHttp(context: CollectionContext): Promise<CollectedItem[]>
   const urls = configuredUrls(context);
   if (urls.length === 0) throw new Error("HTTP source requires query_text, configuration.url, or query_definition.urls");
   const items: CollectedItem[] = [];
+  const baseHeaders = stringMap(context.connectionConfiguration.headers, "headers");
+  const forbidden = Object.keys(baseHeaders).find((key) => ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"].includes(key.toLowerCase()));
+  if (forbidden) throw new Error(`${forbidden} must be supplied through Vault-backed authentication`);
+  const oauthToken = await oauthClientCredentialsToken(context);
   for (const value of urls.slice(0, 50)) {
-    const response = await fetchPublic(value);
+    const url = new URL(value);
+    const headers: Record<string, string> = { accept: "text/html, application/xhtml+xml, application/json;q=0.8, text/plain;q=0.7, */*;q=0.5", ...baseHeaders };
+    requestAuthentication(context, url, headers, oauthToken);
+    const response = await fetchPublic(url.toString(), { headers });
     const mediaType = response.headers.get("content-type")?.split(";", 1)[0] || "application/octet-stream";
     const text = response.text;
     const finalUrl = response.url || value;
@@ -372,6 +420,63 @@ async function collectHttp(context: CollectionContext): Promise<CollectedItem[]>
     });
   }
   return items;
+}
+
+function normalizedTranscript(value: string): string {
+  return value
+    .replace(/^WEBVTT[^\n]*\n+/i, "")
+    .replace(/^\d+\s*$/gm, "")
+    .replace(/^\d{2}:\d{2}(?::\d{2})?[.,]\d{3}\s+-->\s+\d{2}:\d{2}(?::\d{2})?[.,]\d{3}.*$/gm, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+async function collectPublicVideo(context: CollectionContext): Promise<CollectedItem[]> {
+  const configuration = context.connectionConfiguration;
+  const videoUrl = typeof configuration.video_url === "string" ? configuration.video_url : context.queryText;
+  if (!videoUrl) throw new Error("video source requires configuration.video_url");
+  await assertPublicUrl(videoUrl);
+  const mode = String(configuration.transcript_mode ?? "provided");
+  const title = typeof context.queryDefinition.title === "string" && context.queryDefinition.title.trim()
+    ? context.queryDefinition.title.trim() : `Video transcript from ${new URL(videoUrl).hostname}`;
+  let transcript: string | null = null;
+  let provider = mode;
+  if (mode === "provided") {
+    transcript = typeof context.queryDefinition.transcript === "string" ? context.queryDefinition.transcript.trim() : "";
+    if (!transcript) throw new Error("provided transcript is empty");
+  } else if (mode === "transcript-url") {
+    const transcriptUrl = typeof context.queryDefinition.transcript_url === "string" ? context.queryDefinition.transcript_url : "";
+    if (!transcriptUrl) throw new Error("transcript URL is required");
+    const response = await fetchPublic(transcriptUrl, { headers: { accept: "text/plain, text/vtt, application/x-subrip, application/json, application/xml" } });
+    const parsed = parseSourceResponse(response.text, context.queryDefinition.transcript_response_format, response.headers.get("content-type") ?? "");
+    const path = typeof context.queryDefinition.transcript_text_path === "string" ? context.queryDefinition.transcript_text_path : "text";
+    transcript = parsed.format === "text" ? normalizedTranscript(response.text) : mappedText(parsed.value, path);
+  } else if (mode === "transcription-api") {
+    const endpoint = typeof configuration.transcript_endpoint === "string" ? configuration.transcript_endpoint : "";
+    if (!endpoint) throw new Error("transcription API endpoint is required");
+    const url = new URL(endpoint);
+    const headers: Record<string, string> = { accept: "application/json, application/xml, text/plain", "content-type": "application/json", ...stringMap(configuration.headers, "headers") };
+    const oauthToken = await oauthClientCredentialsToken(context);
+    requestAuthentication(context, url, headers, oauthToken);
+    const response = await fetchPublic(url.toString(), { method: "POST", headers, body: JSON.stringify({ url: videoUrl, language: context.queryDefinition.language ?? null }) });
+    const parsed = parseSourceResponse(response.text, context.queryDefinition.transcript_response_format, response.headers.get("content-type") ?? "");
+    const path = typeof context.queryDefinition.transcript_text_path === "string" ? context.queryDefinition.transcript_text_path : "text";
+    transcript = parsed.format === "text" ? normalizedTranscript(response.text) : mappedText(parsed.value, path);
+  } else if (mode !== "openwebui") {
+    throw new Error(`unsupported transcript mode ${mode}`);
+  }
+  if (mode !== "openwebui" && !transcript) throw new Error("transcription source returned no transcript text");
+  return [{
+    externalId: videoUrl,
+    canonicalUrl: videoUrl,
+    title,
+    mediaType: mode === "openwebui" ? "application/vnd.suncoast.video-pending-transcript+json" : "text/plain",
+    bodyText: transcript,
+    inlinePayload: mode === "openwebui" ? { video_url: videoUrl, language: context.queryDefinition.language ?? null } : null,
+    sourceMetadata: { provider: "public-video", video_url: videoUrl, transcript_provider: provider, transcript_pending: mode === "openwebui" },
+    publishedAt: null,
+  }];
 }
 
 function collectManualNote(context: CollectionContext): CollectedItem[] {
@@ -562,6 +667,7 @@ export async function collect(context: CollectionContext): Promise<CollectedItem
     case "apple-app-store": return collectAppleAppStore(context);
     case "hacker-news": return collectHackerNews(context);
     case "public-api": return collectPublicApi(context);
+    case "public-video": return collectPublicVideo(context);
     case "public-web":
     case "rss-atom": return collectHttp(context);
     default: throw new Error(`connector ${context.sourceTypeKey} is registered but not implemented by this service version`);
