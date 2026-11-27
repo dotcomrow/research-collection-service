@@ -17,6 +17,7 @@ const schema = z.object({
   SCHEDULER_POLL_MS: z.coerce.number().int().min(5000).default(30000),
   HTTP_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30000),
   HTTP_MAX_RESPONSE_BYTES: z.coerce.number().int().min(1024).default(10485760),
+  HTTP_MAX_RUN_BYTES: z.coerce.number().int().min(1024).default(26214400),
   VAULT_ADDR: z.string().url().default("http://vault.vault.svc.cluster.local:8200"),
   VAULT_KUBERNETES_ROLE: z.string().min(1).default("research-data-platform"),
   VAULT_TOKEN_FILE: z.string().min(1).default("/var/run/secrets/kubernetes.io/serviceaccount/token"),

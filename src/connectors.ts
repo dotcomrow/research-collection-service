@@ -50,15 +50,15 @@ export async function assertPublicUrl(value: string): Promise<{ url: URL; addres
   return { url, address: selected.address, family: selected.family === 6 ? 6 : 4 };
 }
 
-type PublicResponse = { url: string; status: number; headers: Headers; text: string };
+type PublicResponse = { url: string; status: number; headers: Headers; text: string; bytes: number };
 
-async function readLimitedText(response: Awaited<ReturnType<typeof fetch>>): Promise<string> {
+async function readLimitedText(response: Awaited<ReturnType<typeof fetch>>): Promise<{ text: string; bytes: number }> {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > config.HTTP_MAX_RESPONSE_BYTES) {
     await response.body?.cancel();
     throw new Error(`source response exceeds ${config.HTTP_MAX_RESPONSE_BYTES} bytes`);
   }
-  if (!response.body) return "";
+  if (!response.body) return { text: "", bytes: 0 };
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -72,7 +72,7 @@ async function readLimitedText(response: Awaited<ReturnType<typeof fetch>>): Pro
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total).toString("utf8");
+  return { text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total).toString("utf8"), bytes: total };
 }
 
 export function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
@@ -119,7 +119,8 @@ async function fetchPublic(value: string, request: PublicRequest = {}, redirects
       return fetchPublic(nextUrl.toString(), nextRequest, redirects + 1);
     }
     if (!response.ok) throw new Error(`source returned HTTP ${response.status}`);
-    return { url: response.url || value, status: response.status, headers: response.headers, text: await readLimitedText(response) };
+    const payload = await readLimitedText(response);
+    return { url: response.url || value, status: response.status, headers: response.headers, ...payload };
   } finally {
     await dispatcher.close();
   }
@@ -293,6 +294,7 @@ async function collectPublicApi(context: CollectionContext): Promise<CollectedIt
   const delayMs = Math.min(10_000, Math.max(0, Number(object(configuration.rate_limit).delay_ms) || 0));
   const items: CollectedItem[] = [];
   let cursor: string | null = null;
+  let responseBytes = 0;
   const oauthToken = await oauthClientCredentialsToken(context);
 
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
@@ -324,6 +326,8 @@ async function collectPublicApi(context: CollectionContext): Promise<CollectedIt
       }
     }
     const response = await fetchPublic(url.toString(), { method, headers, body });
+    responseBytes += response.bytes;
+    if (responseBytes > config.HTTP_MAX_RUN_BYTES) throw new Error(`public API run exceeds ${config.HTTP_MAX_RUN_BYTES} response bytes`);
     const payload = JSON.parse(response.text) as unknown;
     const graphQlErrors = protocol === "graphql" ? object(payload).errors : undefined;
     if (Array.isArray(graphQlErrors) && graphQlErrors.length > 0) throw new Error("GraphQL API returned errors");
