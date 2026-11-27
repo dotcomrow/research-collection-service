@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
 import { Agent, fetch, type Headers } from "undici";
@@ -8,6 +9,7 @@ export type CollectionContext = {
   connectionConfiguration: Record<string, unknown>;
   queryText: string | null;
   queryDefinition: Record<string, unknown>;
+  credentialValue?: string | null;
 };
 
 export type CollectedItem = {
@@ -50,6 +52,29 @@ export async function assertPublicUrl(value: string): Promise<{ url: URL; addres
 
 type PublicResponse = { url: string; status: number; headers: Headers; text: string };
 
+async function readLimitedText(response: Awaited<ReturnType<typeof fetch>>): Promise<string> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > config.HTTP_MAX_RESPONSE_BYTES) {
+    await response.body?.cancel();
+    throw new Error(`source response exceeds ${config.HTTP_MAX_RESPONSE_BYTES} bytes`);
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > config.HTTP_MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      throw new Error(`source response exceeds ${config.HTTP_MAX_RESPONSE_BYTES} bytes`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total).toString("utf8");
+}
+
 export function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
   return (_hostname, options, callback) => {
     if (options.all) {
@@ -60,7 +85,9 @@ export function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
   };
 }
 
-async function fetchPublic(value: string, redirects = 0): Promise<PublicResponse> {
+type PublicRequest = { method?: string; headers?: Record<string, string>; body?: string };
+
+async function fetchPublic(value: string, request: PublicRequest = {}, redirects = 0): Promise<PublicResponse> {
   if (redirects > 3) throw new Error("source redirected too many times");
   const resolved = await assertPublicUrl(value);
   const dispatcher = new Agent({
@@ -73,16 +100,26 @@ async function fetchPublic(value: string, redirects = 0): Promise<PublicResponse
       dispatcher,
       redirect: "manual",
       signal: AbortSignal.timeout(config.HTTP_TIMEOUT_MS),
-      headers: { "user-agent": "SuncoastResearchCollector/0.1 (+https://suncoast.systems)" }
+      method: request.method ?? "GET",
+      body: request.body,
+      headers: {
+        "user-agent": "SuncoastResearchCollector/0.1 (+https://suncoast.systems)",
+        ...request.headers,
+      }
     });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       await response.body?.cancel();
       if (!location) throw new Error("source redirect omitted location");
-      return fetchPublic(new URL(location, resolved.url).toString(), redirects + 1);
+      const nextUrl = new URL(location, resolved.url);
+      const sameOrigin = nextUrl.origin === resolved.url.origin;
+      const nextRequest = response.status === 303
+        ? { method: "GET", headers: sameOrigin ? request.headers : undefined }
+        : { ...request, headers: sameOrigin ? request.headers : undefined };
+      return fetchPublic(nextUrl.toString(), nextRequest, redirects + 1);
     }
     if (!response.ok) throw new Error(`source returned HTTP ${response.status}`);
-    return { url: response.url || value, status: response.status, headers: response.headers, text: await response.text() };
+    return { url: response.url || value, status: response.status, headers: response.headers, text: await readLimitedText(response) };
   } finally {
     await dispatcher.close();
   }
@@ -94,6 +131,215 @@ function configuredUrls(context: CollectionContext): string[] {
   const configured = context.connectionConfiguration.url;
   const single = context.queryText || (typeof configured === "string" ? configured : null);
   return single ? [single] : [];
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function stringMap(value: unknown, label: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(object(value))) {
+    if (typeof entry !== "string" && typeof entry !== "number" && typeof entry !== "boolean") {
+      throw new Error(`${label}.${key} must be a string, number, or boolean`);
+    }
+    result[key] = String(entry);
+  }
+  return result;
+}
+
+export function valueAtPath(value: unknown, path: string): unknown {
+  if (!path.trim()) return value;
+  return path.split(".").reduce<unknown>((current, segment) => {
+    if (Array.isArray(current) && /^\d+$/.test(segment)) return current[Number(segment)];
+    return current && typeof current === "object" ? (current as Record<string, unknown>)[segment] : undefined;
+  }, value);
+}
+
+export function validateJsonSchema(value: unknown, schemaValue: unknown, path = "response"): void {
+  const schema = object(schemaValue);
+  if (Object.keys(schema).length === 0) return;
+  const type = typeof schema.type === "string" ? schema.type : null;
+  const matches = type === null
+    || (type === "object" && Boolean(value) && typeof value === "object" && !Array.isArray(value))
+    || (type === "array" && Array.isArray(value))
+    || (type === "string" && typeof value === "string")
+    || (type === "number" && typeof value === "number" && Number.isFinite(value))
+    || (type === "integer" && typeof value === "number" && Number.isInteger(value))
+    || (type === "boolean" && typeof value === "boolean")
+    || (type === "null" && value === null);
+  if (!matches) throw new Error(`${path} does not match JSON schema type ${type}`);
+  if (Array.isArray(schema.required)) {
+    const candidate = object(value);
+    for (const required of schema.required) {
+      if (typeof required === "string" && !(required in candidate)) throw new Error(`${path}.${required} is required by the response schema`);
+    }
+  }
+  const properties = object(schema.properties);
+  const candidate = object(value);
+  for (const [key, childSchema] of Object.entries(properties)) {
+    if (key in candidate) validateJsonSchema(candidate[key], childSchema, `${path}.${key}`);
+  }
+  if (Array.isArray(value) && schema.items) {
+    value.forEach((entry, index) => validateJsonSchema(entry, schema.items, `${path}[${index}]`));
+  }
+}
+
+function mappedText(recordValue: unknown, path: unknown): string | null {
+  if (typeof path !== "string" || !path.trim()) return null;
+  const value = valueAtPath(recordValue, path);
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" ? value.trim() || null : String(value);
+}
+
+export function mapPublicApiRecords(payload: unknown, queryDefinition: Record<string, unknown>, endpoint: string): CollectedItem[] {
+  validateJsonSchema(payload, queryDefinition.response_schema);
+  const mapping = object(queryDefinition.response);
+  const recordsValue = valueAtPath(payload, typeof mapping.records_path === "string" ? mapping.records_path : "");
+  const records = Array.isArray(recordsValue) ? recordsValue : recordsValue === undefined || recordsValue === null ? [] : [recordsValue];
+  return records.map((entry) => {
+    const serialized = JSON.stringify(entry);
+    const externalId = mappedText(entry, mapping.id_path)
+      ?? createHash("sha256").update(serialized).digest("hex");
+    const content = mappedText(entry, mapping.content_path);
+    return {
+      externalId,
+      canonicalUrl: mappedText(entry, mapping.url_path),
+      title: mappedText(entry, mapping.title_path) ?? `API record ${externalId}`,
+      mediaType: "application/json",
+      bodyText: content ?? serialized,
+      inlinePayload: entry,
+      sourceMetadata: { provider: "public-api", endpoint },
+      publishedAt: mappedText(entry, mapping.published_at_path),
+    };
+  });
+}
+
+function requestAuthentication(context: CollectionContext, url: URL, headers: Record<string, string>, oauthToken: string | null): void {
+  const auth = object(context.connectionConfiguration.auth);
+  const type = typeof auth.type === "string" ? auth.type : "none";
+  if (type === "none") return;
+  if (type === "oauth2-client-credentials") {
+    if (!oauthToken) throw new Error("OAuth 2 token request returned no access token");
+    headers.authorization = `Bearer ${oauthToken}`;
+    return;
+  }
+  if (!context.credentialValue) throw new Error(`public API ${type} authentication requires a Vault credential`);
+  if (type === "bearer") {
+    headers.authorization = `Bearer ${context.credentialValue}`;
+    return;
+  }
+  if (type === "basic") {
+    const username = typeof auth.username === "string" ? auth.username : "";
+    if (!username) throw new Error("basic API authentication requires a username");
+    headers.authorization = `Basic ${Buffer.from(`${username}:${context.credentialValue}`).toString("base64")}`;
+    return;
+  }
+  if (type === "api-key") {
+    const name = typeof auth.api_key_name === "string" ? auth.api_key_name.trim() : "";
+    if (!name) throw new Error("API key authentication requires a header or parameter name");
+    if (auth.api_key_location === "query") url.searchParams.set(name, context.credentialValue);
+    else headers[name] = context.credentialValue;
+    return;
+  }
+  throw new Error(`unsupported public API authentication type ${type}`);
+}
+
+async function oauthClientCredentialsToken(context: CollectionContext): Promise<string | null> {
+  const auth = object(context.connectionConfiguration.auth);
+  if (auth.type !== "oauth2-client-credentials") return null;
+  if (!context.credentialValue) throw new Error("OAuth 2 client credentials require a Vault client secret");
+  const tokenUrl = typeof auth.token_url === "string" ? auth.token_url : "";
+  const clientId = typeof auth.client_id === "string" ? auth.client_id : "";
+  if (!tokenUrl || !clientId) throw new Error("OAuth 2 client credentials require token_url and client_id");
+  const parameters = new URLSearchParams({
+    grant_type: "client_credentials",
+    client_id: clientId,
+    client_secret: context.credentialValue,
+  });
+  if (typeof auth.scopes === "string" && auth.scopes.trim()) parameters.set("scope", auth.scopes.trim());
+  if (typeof auth.audience === "string" && auth.audience.trim()) parameters.set("audience", auth.audience.trim());
+  const response = await fetchPublic(tokenUrl, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+    body: parameters.toString(),
+  });
+  const payload = JSON.parse(response.text) as unknown;
+  const accessToken = object(payload).access_token;
+  if (typeof accessToken !== "string" || !accessToken) throw new Error("OAuth 2 token response omitted access_token");
+  return accessToken;
+}
+
+function positiveInteger(value: unknown, fallback: number, maximum: number): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, maximum) : fallback;
+}
+
+async function collectPublicApi(context: CollectionContext): Promise<CollectedItem[]> {
+  const configuration = context.connectionConfiguration;
+  const endpoint = typeof configuration.endpoint === "string" ? configuration.endpoint : context.queryText;
+  if (!endpoint) throw new Error("public API source requires configuration.endpoint");
+  const protocol = configuration.protocol === "graphql" ? "graphql" : "rest";
+  const method = protocol === "graphql" ? "POST" : String(configuration.method ?? "GET").toUpperCase();
+  if (!(["GET", "POST", "PUT", "PATCH"] as string[]).includes(method)) throw new Error(`unsupported public API method ${method}`);
+  const baseHeaders = stringMap(configuration.headers, "headers");
+  const forbidden = Object.keys(baseHeaders).find((key) => ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"].includes(key.toLowerCase()));
+  if (forbidden) throw new Error(`${forbidden} must be supplied through Vault-backed authentication`);
+  const queryParameters = stringMap(configuration.query_parameters, "query_parameters");
+  const pagination = object(configuration.pagination);
+  const paginationType = typeof pagination.type === "string" ? pagination.type : "none";
+  const pageSize = positiveInteger(pagination.page_size, 50, 500);
+  const maxPages = positiveInteger(pagination.max_pages, 1, 20);
+  const delayMs = Math.min(10_000, Math.max(0, Number(object(configuration.rate_limit).delay_ms) || 0));
+  const items: CollectedItem[] = [];
+  let cursor: string | null = null;
+  const oauthToken = await oauthClientCredentialsToken(context);
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const url = new URL(endpoint);
+    for (const [key, value] of Object.entries(queryParameters)) url.searchParams.set(key, value);
+    const headers: Record<string, string> = { accept: "application/json", ...baseHeaders };
+    requestAuthentication(context, url, headers, oauthToken);
+    const pageParameter = typeof pagination.page_parameter === "string" ? pagination.page_parameter : paginationType === "offset" ? "offset" : "page";
+    const sizeParameter = typeof pagination.page_size_parameter === "string" ? pagination.page_size_parameter : "limit";
+    const cursorParameter = typeof pagination.cursor_parameter === "string" ? pagination.cursor_parameter : "cursor";
+    const pagingValues: Record<string, unknown> = {};
+    if (paginationType === "page") pagingValues[pageParameter] = pageIndex + 1;
+    if (paginationType === "offset") pagingValues[pageParameter] = pageIndex * pageSize;
+    if (paginationType === "cursor" && cursor) pagingValues[cursorParameter] = cursor;
+    if (paginationType !== "none") pagingValues[sizeParameter] = pageSize;
+
+    let body: string | undefined;
+    if (protocol === "graphql") {
+      const query = typeof context.queryDefinition.graphql_query === "string" ? context.queryDefinition.graphql_query : "";
+      if (!query.trim()) throw new Error("GraphQL collection requires query_definition.graphql_query");
+      headers["content-type"] = "application/json";
+      body = JSON.stringify({ query, variables: { ...object(context.queryDefinition.variables), ...pagingValues } });
+    } else {
+      if (method === "GET") {
+        for (const [key, value] of Object.entries(pagingValues)) url.searchParams.set(key, String(value));
+      } else {
+        headers["content-type"] = "application/json";
+        body = JSON.stringify({ ...object(context.queryDefinition.request_body), ...pagingValues });
+      }
+    }
+    const response = await fetchPublic(url.toString(), { method, headers, body });
+    const payload = JSON.parse(response.text) as unknown;
+    const graphQlErrors = protocol === "graphql" ? object(payload).errors : undefined;
+    if (Array.isArray(graphQlErrors) && graphQlErrors.length > 0) throw new Error("GraphQL API returned errors");
+    const pageItems = mapPublicApiRecords(payload, context.queryDefinition, endpoint);
+    items.push(...pageItems);
+    if (paginationType === "none") break;
+    if (paginationType === "cursor") {
+      const nextPath = typeof pagination.next_cursor_path === "string" ? pagination.next_cursor_path : "next_cursor";
+      const next = valueAtPath(payload, nextPath);
+      const nextCursor = typeof next === "string" || typeof next === "number" ? String(next) : null;
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
+    } else if (pageItems.length < pageSize) break;
+    if (delayMs > 0 && pageIndex + 1 < maxPages) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  return items;
 }
 
 async function collectHttp(context: CollectionContext): Promise<CollectedItem[]> {
@@ -311,8 +557,8 @@ export async function collect(context: CollectionContext): Promise<CollectedItem
     case "manual-note": return collectManualNote(context);
     case "apple-app-store": return collectAppleAppStore(context);
     case "hacker-news": return collectHackerNews(context);
+    case "public-api": return collectPublicApi(context);
     case "public-web":
-    case "public-api":
     case "rss-atom": return collectHttp(context);
     default: throw new Error(`connector ${context.sourceTypeKey} is registered but not implemented by this service version`);
   }

@@ -6,7 +6,7 @@ process.env.DB_USER = "test";
 process.env.DB_PASSWORD = "test";
 process.env.KAFKA_BROKERS = "localhost:9092";
 
-const { assertPublicUrl, discoverLinks, parseAppleSearchPayload, parseAppleReviewPayload, parseHackerNewsPayload, pinnedLookup } = await import("../src/connectors.js");
+const { assertPublicUrl, discoverLinks, mapPublicApiRecords, parseAppleSearchPayload, parseAppleReviewPayload, parseHackerNewsPayload, pinnedLookup, validateJsonSchema, valueAtPath } = await import("../src/connectors.js");
 
 test("HTTP connector rejects loopback and URL credentials", async () => {
   await assert.rejects(() => assertPublicUrl("http://127.0.0.1/private"), /private, loopback/);
@@ -58,4 +58,27 @@ test("link discovery resolves relative URLs and removes tracking parameters", ()
     10,
   );
   assert.deepEqual(links, ["https://example.com/reviews?id=4", "https://other.example/apps"]);
+});
+
+test("public API mapping supports nested arrays and stable artifact fields", () => {
+  const payload = { data: { records: [{ uuid: "a-1", attributes: { title: "Account pain", body: "Export is missing." }, links: { web: "https://example.com/a-1" }, created: "2026-11-27T12:00:00Z" }] } };
+  const items = mapPublicApiRecords(payload, {
+    response: {
+      records_path: "data.records", id_path: "uuid", title_path: "attributes.title",
+      content_path: "attributes.body", url_path: "links.web", published_at_path: "created",
+    },
+    response_schema: { type: "object", required: ["data"] },
+  }, "https://api.example.com/records");
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.externalId, "a-1");
+  assert.equal(items[0]?.title, "Account pain");
+  assert.equal(items[0]?.bodyText, "Export is missing.");
+  assert.equal(items[0]?.canonicalUrl, "https://example.com/a-1");
+});
+
+test("public API schema validation reports missing required fields", () => {
+  assert.throws(() => validateJsonSchema({ title: "Missing id" }, {
+    type: "object", required: ["id"], properties: { id: { type: "string" } },
+  }), /response\.id is required/);
+  assert.equal(valueAtPath({ data: { items: [{ id: 4 }] } }, "data.items.0.id"), 4);
 });

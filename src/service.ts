@@ -9,6 +9,7 @@ import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { intervalMilliseconds, nextRunAt } from "./schedule.js";
 import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
+import { readCredentialValue } from "./vault.js";
 
 let kafkaReady = false;
 let shuttingDown = false;
@@ -258,7 +259,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
   const loaded = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
       `SELECT cs.id, cs.project_id, cs.created_by, sc.id AS source_connection_id, sc.source_type_key,
-              sc.configuration AS connection_configuration, sq.query_text, sq.query_definition,
+              sc.configuration AS connection_configuration, sc.credential_ref, sq.query_text, sq.query_definition,
               istep.id AS investigation_step_id,
               rpt.program_id, rpt.program_source_id, rp.discovery_policy, rp.revisit_policy
        FROM research.collection_specs cs
@@ -272,6 +273,7 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
     return result.rows[0] as {
       id: string; project_id: string; created_by: string | null; source_connection_id: string; source_type_key: string;
       connection_configuration: Record<string, unknown>; query_text: string | null; query_definition: Record<string, unknown>;
+      credential_ref: string | null;
       investigation_step_id: string | null;
       program_id: string | null; program_source_id: string | null;
       discovery_policy: Record<string, unknown> | null; revisit_policy: Record<string, unknown> | null;
@@ -296,11 +298,13 @@ async function handleCollection(event: ResearchEvent): Promise<void> {
   await updateInvestigationStep(workspaceId, loaded.investigation_step_id, "running");
 
   try {
+    const credentialValue = loaded.credential_ref ? await readCredentialValue(loaded.credential_ref) : null;
     const items = await collect({
       sourceTypeKey: loaded.source_type_key,
       connectionConfiguration: loaded.connection_configuration ?? {},
       queryText: loaded.query_text,
-      queryDefinition: loaded.query_definition ?? {}
+      queryDefinition: loaded.query_definition ?? {},
+      credentialValue,
     });
     let createdCount = 0;
     for (const item of items) {

@@ -33,6 +33,22 @@ is published and STARTED.
 Intervals accept seconds or values such as `15m`, `6h`, and `1d`. Cron
 expressions use the collection specification's timezone.
 
+## Public API tasks
+
+The `public-api` connector supports REST and GraphQL, GET/POST/PUT/PATCH,
+public headers and query parameters, JSON request bodies or GraphQL variables,
+dot-path response mapping, optional basic JSON Schema validation, and bounded
+page, offset, or cursor pagination. Runs are limited to 20 pages of 500 records
+per page, 10 MiB per HTTP response, and may pause up to 10 seconds between
+pages.
+
+Bearer tokens, API keys, and basic-auth passwords are read only at execution
+time. A task stores a reference such as `secret/research-api-example-token`;
+the referenced Vault secret must be flat and contain exactly one key named
+`value`. Never put `Authorization`, cookies, API keys, or passwords in the
+public-header configuration. The service account reads only matching
+`secret/research-api-*` values through Kubernetes authentication.
+
 ```sh
 cp .env.example .env
 npm install
