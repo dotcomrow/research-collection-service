@@ -10,6 +10,8 @@ import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js
 import { intervalMilliseconds, nextRunAt } from "./schedule.js";
 import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
 import { readCredentialValue } from "./vault.js";
+import { startPreviewCleanupServer } from "./preview-cleanup-server.js";
+import { purgeStagedWorkspace } from "./staging-cleanup.js";
 
 let kafkaReady = false;
 let shuttingDown = false;
@@ -116,24 +118,28 @@ async function persistArtifact(workspaceId: string, projectId: string, runId: st
   const content = payloadText(item);
   const digest = sha256(content);
   const bytes = Buffer.byteLength(content);
-  let bodyText = item.bodyText;
-  let inlinePayload = item.inlinePayload;
-  let objectUri: string | null = null;
-  let storageProfile = "inline";
-  if (bytes > config.INLINE_MAX_BYTES) {
-    const relative = path.join(workspaceId, projectId, new Date().toISOString().slice(0, 10), digest);
-    const target = path.join(config.ARTIFACT_STAGING_PATH, relative);
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, content, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
-    bodyText = null;
-    inlinePayload = null;
-    objectUri = `file://${target}`;
-    storageProfile = "cluster-staging";
-  }
-  const externalId = item.externalId ? `${item.externalId}#sha256=${digest}` : digest;
+  const externalId = item.externalId ? item.externalId + "#sha256=" + digest : digest;
   return withWorkspace(workspaceId, async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", ["billing-preview-" + workspaceId]);
+    const { rowCount } = await client.query("SELECT 1 FROM research.workspaces WHERE id = $1 AND status = 'active'", [workspaceId]);
+    if (rowCount !== 1) return undefined;
+
+    let bodyText = item.bodyText;
+    let inlinePayload = item.inlinePayload;
+    let objectUri: string | null = null;
+    let storageProfile = "inline";
+    if (bytes > config.INLINE_MAX_BYTES) {
+      const relative = path.join(workspaceId, projectId, new Date().toISOString().slice(0, 10), digest);
+      const target = path.join(config.ARTIFACT_STAGING_PATH, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+      bodyText = null;
+      inlinePayload = null;
+      objectUri = `file://${target}`;
+      storageProfile = "cluster-staging";
+    }
     const result = await client.query(
       `INSERT INTO research.artifacts
         (workspace_id, project_id, collection_run_id, source_connection_id, artifact_type,
@@ -605,6 +611,10 @@ const healthServer = createServer(async (req, res) => {
   res.writeHead(404).end();
 }).listen(config.PORT);
 
+const cleanupServer = startPreviewCleanupServer(
+  (workspaceId) => purgeStagedWorkspace(config.ARTIFACT_STAGING_PATH, workspaceId),
+);
+
 async function main(): Promise<void> {
   await producer.connect();
   await consumer.connect();
@@ -623,6 +633,7 @@ void main().catch((error) => {
 
 async function shutdown(): Promise<void> {
   shuttingDown = true;
+  cleanupServer.close();
   healthServer.close();
   await Promise.allSettled([consumer.disconnect(), producer.disconnect(), pool.end()]);
 }
