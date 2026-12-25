@@ -120,3 +120,45 @@ test("disallowed or malformed collection fails honestly instead of skipping rest
   await assert.rejects(()=>collectGooglePlay(task({category:"BUSINESS",review_limit:101}),async()=>{throw Error("must not request")}),/review_limit/);
 });
 
+
+test("HTML parsing does not discover links from comments, scripts, styles or inert elements", () => {
+  const link = (id: string) => '<a href="/store/apps/details?id=com.fixture.' + id + '">App</a>';
+  const page = '<!-- ' + link("comment") + ' -->' +
+    '<script>const markup = ' + JSON.stringify(link("script")) + ';</script ignored>' +
+    '<style>' + link("style") + '</style>' +
+    '<template>' + link("template") + '</template>' +
+    '<noscript>' + link("noscript") + '</noscript>' +
+    '<div hidden>' + link("hidden") + '</div>' +
+    link("real");
+  assert.deepEqual(discoverGooglePlayPackageIds(page, 20), ["com.fixture.real"]);
+});
+
+test("JSON-LD must be an actual script element; tolerant HTML closing tags preserve genuine evidence", () => {
+  const id = "com.fixture.scheduler";
+  const fakeData = JSON.stringify({"@type":"SoftwareApplication",name:"Fake listing",
+    url:"https://play.google.com/store/apps/details?id=" + id});
+  const fake = '<script type="application/ld+json">' + fakeData + '</script>';
+  const real = detail(id).replace('<script type="application/ld+json">','<SCRIPT TYPE=application/ld+json>')
+    .replace('</script>', '</SCRIPT ignored>');
+  const page = real.replace('<head>', '<head><!--' + fake + '-->')
+    .replace('<body>', '<body><template>' + fake + '</template><noscript>' + fake + '</noscript>');
+  const result = parseGooglePlayDetail(page, id, "us", "scheduling");
+  assert.equal(result.listing.title, "Fixture Scheduler");
+  assert.equal(result.reviews[0]?.bodyText, "I paid & shifts still don't sync.\nManual workaround.");
+  assert.throws(() => parseGooglePlayDetail('<!--' + fake + '--><template>' + fake + '</template>', id, "us", "scheduling"),
+    /matching public SoftwareApplication/);
+});
+
+test("only visible review body text is collected; script and comment text cannot pollute evidence", () => {
+  const id = "com.fixture.scheduler";
+  const page = detail(id).replace("Manual workaround.", "Manual workaround.<!-- hidden comment -->" +
+    '<script>hidden script</script ignored><style>hidden CSS</style><template>hidden template</template>' +
+    '<span hidden>hidden span</span>');
+  const result = parseGooglePlayDetail(page, id, "us", "scheduling");
+  assert.equal(result.reviews[0]?.bodyText, "I paid & shifts still don't sync.\nManual workaround.");
+});
+
+test("oversized nesting fails before recursive evidence-tree processing", () => {
+  const deep = "<div>".repeat(150) + "App" + "</div>".repeat(150);
+  assert.throws(() => discoverGooglePlayPackageIds(deep, 10), /nesting limit/);
+});
