@@ -69,3 +69,9 @@ npm test
 npm run build
 kubectl apply --dry-run=client -f manifests/
 ```
+
+### Collect app reviews for opportunity research
+
+Apple sources with `queryDefinition.ai_extraction` set to `{"enabled":true,"profile":"review-v1"}` collect review bodies only. Set `queryDefinition.track_id` to a string of 1–20 digits to check an exact app in the selected storefront. Otherwise the collector searches by name and samples across up to ten apps in round-robin order. The total `review_limit` defaults to 25 and is capped at 100. Only the latest feed page per app is sampled, so counts do not represent total demand. Product name, rating and author stay in metadata. The app page is used when the feed supplies no review link.
+
+The API expands the profile for the processing worker. Existing tasks without the profile keep the listing and review behavior. Use a new task to analyze already-seen reviews because collection skips identical records on the same connection.
