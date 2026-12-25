@@ -1,4 +1,4 @@
-import { XMLParser } from "fast-xml-parser";
+import { parse, defaultTreeAdapter, type DefaultTreeAdapterTypes } from "parse5";
 import type { CollectionContext, CollectedItem } from "./connectors.js";
 
 const origin = "https://play.google.com";
@@ -10,7 +10,6 @@ const packageId = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 255 && packagePattern.test(value);
 const str = (v: unknown): string | null => typeof v === "string" && v.trim() ? v.trim() : null;
 const obj = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
-const arr = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 const num = (v: unknown): number | null =>
   (typeof v === "number" || typeof v === "string" && v.trim() !== "") && Number.isFinite(Number(v)) ? Number(v) : null;
 const integer = (v: unknown): number | null => {
@@ -24,31 +23,42 @@ function bounded(v: unknown, fallback: number, low: number, high: number, label:
 }
 
 type HtmlNode = { tag: string; attr: Record<string, unknown>; children: HtmlNode[]; text?: string };
-const parser = new XMLParser({
-  preserveOrder: true, ignoreAttributes: false, attributeNamePrefix: "",
-  parseTagValue: false, parseAttributeValue: false, trimValues: false,
-  allowBooleanAttributes: true, htmlEntities: true, maxNestedTags: 100,
-  processEntities: { enabled: true, maxExpansionDepth: 4, maxTotalExpansions: 100000, maxExpandedLength: 100000 },
-  unpairedTags: ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"],
-});
+type StorefrontDocument = { tree: HtmlNode[]; jsonLd: string[] };
+const ignoredElements = new Set(["style", "noscript", "template", "iframe", "object", "embed"]);
 
-function nodes(raw: unknown): HtmlNode[] {
-  return arr(raw).flatMap<HtmlNode>((part) => {
-    const item = obj(part);
-    if (typeof item["#text"] === "string") return [{ tag: "#text", attr: {}, children: [], text: item["#text"] }];
-    const tag = Object.keys(item).find((k) => k !== ":@");
-    return tag ? [{ tag: tag.toLowerCase(), attr: obj(item[":@"]), children: nodes(item[tag]) }] : [];
-  });
-}
-
-function htmlNodes(html: string): HtmlNode[] {
-  // Remove executable/raw-text blocks before using the existing bounded XML parser
-  // on the public storefront's HTML. No XML DTD or custom entities are accepted.
-  const visible = html.replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<!doctype\s+html\s*>/gi, "");
-  if (/<!DOCTYPE\b|<!ENTITY\b/i.test(visible)) throw new Error("unsupported Google Play document declaration");
-  try { return nodes(parser.parse(visible)); } catch { throw new Error("Google Play public HTML could not be parsed"); }
+/** Parse untrusted HTML as inert data; never execute, serialize, or reparse markup.
+ * Collect JSON-LD from actual HTML script nodes only, and exclude non-rendered
+ * nodes from the evidence tree. HTML parsing does not process XML DTD entities.
+ */
+function parseStorefront(html: string): StorefrontDocument {
+  const jsonLd: string[] = [];
+  let nodeCount = 0;
+  const visit = (children: DefaultTreeAdapterTypes.ChildNode[], depth: number): HtmlNode[] => {
+    if (depth > 128) throw new Error("Google Play document exceeds nesting limit");
+    const result: HtmlNode[] = [];
+    for (const node of children) {
+      if (++nodeCount > 200000) throw new Error("Google Play document exceeds node limit");
+      if (defaultTreeAdapter.isTextNode(node)) {
+        result.push({ tag: "#text", attr: {}, children: [], text: node.value });
+        continue;
+      }
+      // Comments, doctypes, and foreign content are not listing/review evidence.
+      if (!defaultTreeAdapter.isElementNode(node) || node.namespaceURI !== "http://www.w3.org/1999/xhtml") continue;
+      const tag = node.tagName;
+      const attr = Object.fromEntries(node.attrs.filter(a => !a.namespace).map(a => [a.name, a.value]));
+      if (tag === "script") {
+        if (attr.type?.trim().toLowerCase() === "application/ld+json") {
+          jsonLd.push(node.childNodes.filter(defaultTreeAdapter.isTextNode).map(n => n.value).join(""));
+        }
+        continue;
+      }
+      if (ignoredElements.has(tag) || Object.hasOwn(attr, "hidden")) continue;
+      result.push({ tag, attr, children: visit(node.childNodes, depth + 1) });
+    }
+    return result;
+  };
+  const document = parse(html, { scriptingEnabled: true });
+  return { tree: visit(document.childNodes, 0), jsonLd };
 }
 
 function* walk(items: HtmlNode[], parent?: HtmlNode): Generator<{ node: HtmlNode; parent: HtmlNode | undefined }> {
@@ -85,7 +95,7 @@ export function parsePlayDownloadBand(label: unknown): number | null {
 
 export function discoverGooglePlayPackageIds(html: string, maximum: number): string[] {
   const found = new Set<string>();
-  for (const { node } of walk(htmlNodes(html))) {
+  for (const { node } of walk(parseStorefront(html).tree)) {
     if (node.tag !== "a" || typeof node.attr.href !== "string") continue;
     try {
       const url = new URL(node.attr.href, origin);
@@ -98,7 +108,7 @@ export function discoverGooglePlayPackageIds(html: string, maximum: number): str
   return [...found];
 }
 
-function jsonLdApplication(html: string, id: string): Record<string, unknown> {
+function jsonLdApplication(blocks: string[], id: string): Record<string, unknown> {
   const candidates: Record<string, unknown>[] = [];
   const visit = (value: unknown) => {
     if (Array.isArray(value)) { for (const x of value) visit(x); return; }
@@ -107,9 +117,8 @@ function jsonLdApplication(html: string, id: string): Record<string, unknown> {
     if (types.includes("SoftwareApplication")) candidates.push(v);
     if (Array.isArray(v["@graph"])) visit(v["@graph"]);
   };
-  for (const block of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-    if (!/\btype\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json'|application\/ld\+json(?=\s|$))/i.test(block[1]!)) continue;
-    try { visit(JSON.parse(block[2]!)); } catch { /* a malformed block is not evidence */ }
+  for (const block of blocks) {
+    try { visit(JSON.parse(block)); } catch { /* a malformed block is not evidence */ }
   }
   const matching = candidates.find(v => {
     if (!str(v.name) || !str(v.url)) return false;
@@ -136,9 +145,9 @@ function reviewDate(display: string | null): string | null {
 
 export function parseGooglePlayDetail(html: string, id: string, country: string, targetName: string): { listing: CollectedItem; reviews: CollectedItem[] } {
   if (!packageId(id) || !countryPattern.test(country)) throw new Error("invalid Google Play listing identity");
-  const ld = jsonLdApplication(html, id);
+  const { tree, jsonLd } = parseStorefront(html);
+  const ld = jsonLdApplication(jsonLd, id);
   const appName = str(ld.name)!;
-  const tree = htmlNodes(html);
   const badge = first(tree, n => n.attr["aria-label"] === "Information badges");
   let downloadLabel: string | null = null;
   if (badge) {
