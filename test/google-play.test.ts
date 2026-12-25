@@ -162,3 +162,46 @@ test("oversized nesting fails before recursive evidence-tree processing", () => 
   const deep = "<div>".repeat(150) + "App" + "</div>".repeat(150);
   assert.throws(() => discoverGooglePlayPackageIds(deep, 10), /nesting limit/);
 });
+
+test("public Google Play JSON-LD app-name slug still identifies the exact package", () => {
+  // The live storefront emits this pathname form in its SoftwareApplication URL.
+  const id = "com.fixture.scheduler";
+  const page = detail(id).replace("/store/apps/details?id=", "/store/apps/details/Fixture_Scheduler?id=")
+    .replace('id=' + id + '"', 'id=' + id + '&hl=en"');
+  const {listing, reviews} = parseGooglePlayDetail(page, id, "us", "scheduling");
+  assert.equal(listing.externalId, "google-play:" + id + ":us:listing");
+  assert.equal(listing.canonicalUrl, "https://play.google.com/store/apps/details?id=" + id + "&gl=us&hl=en");
+  assert.equal(listing.sourceMetadata.downloads_lower_bound, 1000000);
+  assert.equal(listing.sourceMetadata.rating_count, 3175);
+  assert.equal(reviews.length, 2);
+  for (const wrong of [
+    page.replace(id, "com.fixture.different"),
+    page.replace("https://play.google.com", "https://example.com"),
+    page.replace("/store/apps/details/Fixture_Scheduler", "/store/apps/editorial/Fixture_Scheduler"),
+    page.replace("/store/apps/details/Fixture_Scheduler", "/store/apps/details/nested/Fixture_Scheduler"),
+    page.replace("&hl=en", "&id=com.fixture.other"),
+    page.replace("https://play.google.com", "https://user@play.google.com"),
+  ]) assert.throws(() => parseGooglePlayDetail(wrong, id, "us", "scheduling"), /matching public SoftwareApplication/);
+});
+
+test("category discovery recognizes public slug links but will only request canonical detail paths", async () => {
+  const html = '<a href="/store/apps/details/Fixture_One?id=com.fixture.one&amp;hl=en">One</a>' +
+    '<a href="/store/apps/details?id=com.fixture.one">Duplicate</a>' +
+    '<a href="/store/apps/details/Fixture_Two?id=com.fixture.two">Two</a>' +
+    '<a href="/store/apps/details/Bad?id=com.fixture.bad&amp;id=com.fixture.other">Ambiguous</a>' +
+    '<a href="/store/apps/detailsExtra?id=com.fixture.bad">Wrong</a>';
+  assert.deepEqual(discoverGooglePlayPackageIds(html, 10), ["com.fixture.one", "com.fixture.two"]);
+  const calls: string[] = [];
+  const results = await collectGooglePlay(task({category:"BUSINESS",max_apps:2,review_limit:1}), async url => {
+    calls.push(url);
+    const parsed = new URL(url);
+    if (parsed.pathname === "/robots.txt") return {text:policy};
+    if (parsed.pathname.includes("/category/")) return {text:html};
+    const id = parsed.searchParams.get("id")!;
+    return {text:detail(id).replace("/store/apps/details?id=", "/store/apps/details/Fixture_App?id=")};
+  });
+  assert.equal(results.filter(r => r.sourceMetadata.record_kind==="listing").length, 2);
+  assert.equal(results.filter(r => r.sourceMetadata.record_kind==="review").length,1);
+  assert.equal(calls.length,4);
+  assert(calls.slice(2).every(url=>new URL(url).pathname==="/store/apps/details"));
+});
