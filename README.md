@@ -5,7 +5,7 @@ platform. It turns collection specifications into immutable artifacts and
 publishes artifact events for downstream processing.
 
 Initial connector implementations support `manual-note`, `public-web`,
-`public-api`, `public-video`, `rss-atom`, `apple-app-store`, and `hacker-news`. The Apple
+`public-api`, `public-video`, `rss-atom`, `apple-app-store`, `google-play`, and `hacker-news`. The Apple
 connector emits independent product listings and recent review artifacts with
 pricing, ratings, counts, versions, and product identity metadata. The Hacker
 News connector emits independent stories and comments with engagement metadata.
@@ -75,3 +75,41 @@ kubectl apply --dry-run=client -f manifests/
 Apple sources with `queryDefinition.ai_extraction` set to `{"enabled":true,"profile":"review-v1"}` collect review bodies only. Set `queryDefinition.track_id` to a string of 1–20 digits to check an exact app in the selected storefront. Otherwise the collector searches by name and samples across up to ten apps in round-robin order. The total `review_limit` defaults to 25 and is capped at 100. Only the latest feed page per app is sampled, so counts do not represent total demand. Product name, rating and author stay in metadata. The app page is used when the feed supplies no review link.
 
 The API expands the profile for the processing worker. Existing tasks without the profile keep the listing and review behavior. Use a new task to analyze already-seen reviews because collection skips identical records on the same connection.
+
+
+### Google Play public storefront
+
+The credential-free `google-play` connector reads public category and app-detail
+HTML. Supply a `queryDefinition.category` such as `BUSINESS` (discover bounded
+visible app links) or a `queryDefinition.package_id` such as
+`com.whentowork.webview` (one exact app). A plain query text containing a valid
+category or package ID is also accepted. Example category task:
+
+```json
+{
+  "category": "BUSINESS",
+  "country": "us",
+  "max_apps": 10,
+  "min_downloads": 100000,
+  "max_rating": 3.5,
+  "min_rating_count": 500,
+  "review_limit": 25,
+  "ai_extraction": {"enabled": true, "profile": "review-v1"}
+}
+```
+
+Only apps visible on the selected category page are candidates; this is not
+an exhaustive store inventory. Downloads are the displayed **lower bound**
+(e.g. 1M+), not exact install counts. Rating count and review count are
+separate fields. Missing values are null and cannot satisfy numeric filters.
+Reviews are the public detail-page sample, not a complete or necessarily
+recent review feed. Both positive and negative reviews can be sampled.
+`max_apps` is capped at 25 and `review_limit` at 100 across all apps; the
+actual number of reviews can be much lower. Review-v1 collects only genuine
+review bodies, with stable package/review IDs and app metadata.
+
+The connector checks Google Play robots policy, uses bounded paced requests, and
+rejects redirects. It does not request disallowed search or bulk review
+endpoints, private RPCs, or credentials. If policy or page structure cannot
+be interpreted, collection fails explicitly instead of inventing data.
+Live HTML parsing should be smoke-tested before enabling scheduled collection.
