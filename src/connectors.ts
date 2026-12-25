@@ -4,6 +4,7 @@ import { isIP, type LookupFunction } from "node:net";
 import { Agent, fetch, type Headers } from "undici";
 import { XMLParser } from "fast-xml-parser";
 import { config } from "./config.js";
+import { collectGooglePlay } from "./google-play.js";
 
 export type CollectionContext = {
   sourceTypeKey: string;
@@ -86,7 +87,7 @@ export function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
   };
 }
 
-type PublicRequest = { method?: string; headers?: Record<string, string>; body?: string };
+type PublicRequest = { method?: string; headers?: Record<string, string>; body?: string; rejectRedirects?: boolean };
 
 async function fetchPublic(value: string, request: PublicRequest = {}, redirects = 0): Promise<PublicResponse> {
   if (redirects > 3) throw new Error("source redirected too many times");
@@ -111,6 +112,7 @@ async function fetchPublic(value: string, request: PublicRequest = {}, redirects
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       await response.body?.cancel();
+      if (request.rejectRedirects) throw new Error("source redirect is not allowed for this connector");
       if (!location) throw new Error("source redirect omitted location");
       const nextUrl = new URL(location, resolved.url);
       const sameOrigin = nextUrl.origin === resolved.url.origin;
@@ -698,6 +700,18 @@ export async function collect(context: CollectionContext): Promise<CollectedItem
   switch (context.sourceTypeKey) {
     case "manual-note": return collectManualNote(context);
     case "apple-app-store": return collectAppleAppStore(context);
+    case "google-play": {
+      if (context.credentialValue) throw new Error("Google Play public storefront does not use credentials");
+      if (context.connectionConfiguration.provider !== undefined && context.connectionConfiguration.provider !== "public-storefront") throw new Error("unsupported Google Play provider");
+      let bytes = 0, requests = 0;
+      return collectGooglePlay(context, async (url) => {
+        if (requests++ > 0) await new Promise(resolve => setTimeout(resolve, 500));
+        const response = await fetchPublic(url, { headers: { accept: "text/html, text/plain" }, rejectRedirects: true });
+        bytes += response.bytes;
+        if (bytes > config.HTTP_MAX_RUN_BYTES) throw new Error("Google Play run exceeds response byte limit");
+        return response;
+      });
+    }
     case "hacker-news": return collectHackerNews(context);
     case "public-api": return collectPublicApi(context);
     case "public-video": return collectPublicVideo(context);
