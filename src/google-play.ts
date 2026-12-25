@@ -320,6 +320,7 @@ export async function collectGooglePlay(context: CollectionContext, request: (ur
       if (review && reviews.length < reviewLimit) reviews.push(review);
     }
   }
-  return reviewOnly ? reviews : [...listings, ...reviews];
+  return reviewOnly && query.include_listings !== true ? reviews : [...listings, ...reviews];
 }
+
 
