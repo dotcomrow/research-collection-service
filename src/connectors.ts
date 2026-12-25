@@ -575,7 +575,7 @@ export function parseAppleSearchPayload(payload: unknown, targetName: string): C
   }).filter((item) => !item.externalId.endsWith("::listing"));
 }
 
-export function parseAppleReviewPayload(payload: unknown, trackId: string, appName: string, targetName: string): CollectedItem[] {
+export function parseAppleReviewPayload(payload: unknown, trackId: string, appName: string, targetName: string, reviewOnly = false): CollectedItem[] {
   const feed = record(record(payload).feed);
   const entries = Array.isArray(feed.entry) ? feed.entry : [];
   return entries.flatMap((raw) => {
@@ -588,10 +588,10 @@ export function parseAppleReviewPayload(payload: unknown, trackId: string, appNa
     const rating = number(record(entry["im:rating"]).label);
     return [{
       externalId: `apple-app:${trackId}:review:${reviewId}`,
-      canonicalUrl: text(record(entry.link).href),
+      canonicalUrl: text(record(record(entry.link).attributes).href) ?? text(record(entry.link).href),
       title,
       mediaType: "application/vnd.suncoast.software-review+json",
-      bodyText: [`Review of ${appName}`, `Rating: ${rating ?? "Unknown"}`, `Author: ${author ?? "Unknown"}`, content].join("\n"),
+      bodyText: reviewOnly ? content : [`Review of ${appName}`, `Rating: ${rating ?? "Unknown"}`, `Author: ${author ?? "Unknown"}`, content].join("\n"),
       inlinePayload: null,
       sourceMetadata: {
         provider: "apple-app-store", record_kind: "review", track_id: trackId,
@@ -602,28 +602,61 @@ export function parseAppleReviewPayload(payload: unknown, trackId: string, appNa
   });
 }
 
-async function collectAppleAppStore(context: CollectionContext): Promise<CollectedItem[]> {
-  const targetName = text(context.queryDefinition.target_name) ?? context.queryText;
+export async function collectAppleAppStore(
+  context: CollectionContext,
+  request: (url: string) => Promise<{ text: string }> = fetchPublic,
+): Promise<CollectedItem[]> {
+  const query = context.queryDefinition;
+  const extraction = record(query.ai_extraction);
+  const reviewOnly = extraction.enabled === true && extraction.profile === "review-v1";
+  const pin = reviewOnly ? query.track_id : undefined;
+  if (pin !== undefined && (typeof pin !== "string" || !/^[0-9]{1,20}$/.test(pin))) {
+    throw new Error("Apple track_id must be a string of 1 to 20 digits");
+  }
+  const targetName = text(query.target_name) ?? text(context.queryText) ?? pin;
   if (!targetName) throw new Error("Apple App Store collection requires a target name or query text");
-  const country = (text(context.queryDefinition.country) ?? "us").toLowerCase().replace(/[^a-z]/g, "").slice(0, 2) || "us";
-  const limit = Math.min(50, Math.max(1, number(context.queryDefinition.limit) ?? 20));
-  const reviewLimit = Math.min(100, Math.max(0, number(context.queryDefinition.review_limit) ?? 25));
-  const search = await fetchPublic(`https://itunes.apple.com/search?term=${encodeURIComponent(targetName)}&country=${country}&entity=software&limit=${limit}`);
-  const listings = parseAppleSearchPayload(JSON.parse(search.text), targetName);
-  const reviews: CollectedItem[] = [];
+  const country = (text(query.country) ?? "us").toLowerCase().replace(/[^a-z]/g, "").slice(0, 2) || "us";
+  const limit = Math.min(50, Math.max(1, number(query.limit) ?? 20));
+  const reviewLimit = Math.trunc(Math.min(100, Math.max(0, number(query.review_limit) ?? 25)));
+  if (reviewOnly && !reviewLimit) throw new Error("Review analysis requires a positive review_limit");
+  const search = await request(pin
+    ? `https://itunes.apple.com/lookup?id=${pin}&country=${country}&entity=software`
+    : `https://itunes.apple.com/search?term=${encodeURIComponent(targetName)}&country=${country}&entity=software&limit=${limit}`);
+  const listings = parseAppleSearchPayload(JSON.parse(search.text), targetName)
+    .filter((item) => !pin || item.sourceMetadata.track_id === pin);
+  if (pin && !listings.length) throw new Error(`Apple app ${pin} unavailable in ${country}`);
+  const batches: CollectedItem[][] = [];
+  let remaining = reviewLimit;
+  let failed = 0;
   for (const listing of listings.slice(0, 10)) {
-    if (reviews.length >= reviewLimit) break;
+    if (!remaining || (reviewOnly && batches.length >= reviewLimit)) break;
     const trackId = String(listing.sourceMetadata.track_id ?? "");
     if (!trackId) continue;
     try {
-      const response = await fetchPublic(`https://itunes.apple.com/${country}/rss/customerreviews/id=${encodeURIComponent(trackId)}/sortBy=mostRecent/json`);
-      const parsed = parseAppleReviewPayload(JSON.parse(response.text), trackId, listing.title ?? "Application", targetName);
-      reviews.push(...parsed.slice(0, Math.max(0, reviewLimit - reviews.length)));
+      const response = await request(`https://itunes.apple.com/${country}/rss/customerreviews/id=${encodeURIComponent(trackId)}/sortBy=mostRecent/json`);
+      const parsed = parseAppleReviewPayload(JSON.parse(response.text), trackId, listing.title ?? "Application", targetName, reviewOnly);
+      if (!parsed.length) continue;
+      if (reviewOnly) {
+        for (const item of parsed) item.canonicalUrl ??= listing.canonicalUrl;
+      }
+      batches.push(parsed.slice(0, remaining));
+      if (!reviewOnly) remaining = Math.max(0, remaining - parsed.length);
     } catch (error) {
+      failed++;
       console.warn(`[research-collection-service] Apple reviews unavailable for ${trackId}:`, error instanceof Error ? error.message : error);
     }
   }
-  return [...listings, ...reviews];
+  if (!reviewOnly) return [...listings, ...batches.flat()];
+  if (failed && !batches.length) throw new Error("Apple review feeds unavailable. No reviews collected");
+  // Keep the global limit while giving more than the first search hit a voice.
+  const reviews: CollectedItem[] = [];
+  for (let i = 0; reviews.length < reviewLimit && batches.some((batch) => batch[i]); i++) {
+    for (const batch of batches) {
+      const review = batch[i];
+      if (review && reviews.length < reviewLimit) reviews.push(review);
+    }
+  }
+  return reviews;
 }
 
 export function parseHackerNewsPayload(payload: unknown, targetName: string): CollectedItem[] {
