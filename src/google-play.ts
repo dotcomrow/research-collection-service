@@ -84,6 +84,21 @@ function publicAppUrl(id: string, country: string): URL {
   return url;
 }
 
+// Play emits both /store/apps/details?id=... and
+// /store/apps/details/App_Name?id=... in public HTML. Treat the package ID as
+// the identity, never the cosmetic slug. Requests still use publicAppUrl so
+// discovered URLs are not followed directly.
+function publicListingPackage(value: string): string | null {
+  try {
+    const url = new URL(value, origin);
+    if (url.origin !== origin || url.username || url.password) return null;
+    if (!/^\/store\/apps\/details(?:\/[^/]+)?$/.test(url.pathname)) return null;
+    const ids = url.searchParams.getAll("id");
+    const id = ids.length === 1 ? ids[0] : null;
+    return packageId(id) ? id : null;
+  } catch { return null; }
+}
+
 export function parsePlayDownloadBand(label: unknown): number | null {
   if (typeof label !== "string") return null;
   const match = /^(\d+(?:,\d{3})*(?:\.\d+)?)\s*([KMBT]?)\s*\+$/i.exec(label.trim());
@@ -97,12 +112,8 @@ export function discoverGooglePlayPackageIds(html: string, maximum: number): str
   const found = new Set<string>();
   for (const { node } of walk(parseStorefront(html).tree)) {
     if (node.tag !== "a" || typeof node.attr.href !== "string") continue;
-    try {
-      const url = new URL(node.attr.href, origin);
-      if (url.origin !== origin || url.pathname !== "/store/apps/details" || url.username || url.password) continue;
-      const id = url.searchParams.get("id");
-      if (packageId(id)) found.add(id);
-    } catch { /* invalid link */ }
+    const id = publicListingPackage(node.attr.href);
+    if (id !== null) found.add(id);
     if (found.size >= maximum) break;
   }
   return [...found];
@@ -122,10 +133,7 @@ function jsonLdApplication(blocks: string[], id: string): Record<string, unknown
   }
   const matching = candidates.find(v => {
     if (!str(v.name) || !str(v.url)) return false;
-    try {
-      const url = new URL(String(v.url), origin);
-      return url.origin === origin && url.pathname === "/store/apps/details" && url.searchParams.get("id") === id;
-    } catch { return false; }
+    return publicListingPackage(String(v.url)) === id;
   });
   if (!matching) throw new Error("Google Play page omitted a matching public SoftwareApplication listing");
   return matching;
