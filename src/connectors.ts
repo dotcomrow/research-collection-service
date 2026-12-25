@@ -624,13 +624,30 @@ export async function collectAppleAppStore(
   const search = await request(pin
     ? `https://itunes.apple.com/lookup?id=${pin}&country=${country}&entity=software`
     : `https://itunes.apple.com/search?term=${encodeURIComponent(targetName)}&country=${country}&entity=software&limit=${limit}`);
-  const listings = parseAppleSearchPayload(JSON.parse(search.text), targetName)
+  const minRatings = query.min_rating_count === undefined ? null : query.min_rating_count;
+  const maxRating = query.max_rating === undefined ? null : query.max_rating;
+  const maxApps = query.max_apps === undefined ? 10 : query.max_apps;
+  if ((minRatings !== null && (typeof minRatings !== "number" || !Number.isSafeInteger(minRatings) || minRatings < 0)) ||
+      (maxRating !== null && (typeof maxRating !== "number" || !Number.isFinite(maxRating) || maxRating < 1 || maxRating > 5)) ||
+      typeof maxApps !== "number" || !Number.isInteger(maxApps) || maxApps < 1 || maxApps > 25) {
+    throw new Error("invalid Apple marketplace filter");
+  }
+  if (query.min_downloads !== undefined) throw new Error("Apple does not publish download counts; use min_rating_count instead");
+  const candidates = parseAppleSearchPayload(JSON.parse(search.text), targetName)
     .filter((item) => !pin || item.sourceMetadata.track_id === pin);
-  if (pin && !listings.length) throw new Error(`Apple app ${pin} unavailable in ${country}`);
+  const listings = candidates.filter(item => {
+    const rating = item.sourceMetadata.rating, count = item.sourceMetadata.rating_count;
+    return (minRatings === null || typeof count === "number" && count >= minRatings) &&
+      (maxRating === null || typeof rating === "number" && rating >= 1 && rating <= maxRating);
+  });
+  for (const item of listings) Object.assign(item.sourceMetadata, { country, app_name:item.title,
+    app_rating:item.sourceMetadata.rating, app_rating_count:item.sourceMetadata.rating_count,
+    downloads_lower_bound:null, audience_measure:"rating-count-proxy" });
+  if (pin && !candidates.length) throw new Error(`Apple app ${pin} unavailable in ${country}`);
   const batches: CollectedItem[][] = [];
   let remaining = reviewLimit;
   let failed = 0;
-  for (const listing of listings.slice(0, 10)) {
+  for (const listing of listings.slice(0, maxApps)) {
     if (!remaining || (reviewOnly && batches.length >= reviewLimit)) break;
     const trackId = String(listing.sourceMetadata.track_id ?? "");
     if (!trackId) continue;
@@ -638,8 +655,11 @@ export async function collectAppleAppStore(
       const response = await request(`https://itunes.apple.com/${country}/rss/customerreviews/id=${encodeURIComponent(trackId)}/sortBy=mostRecent/json`);
       const parsed = parseAppleReviewPayload(JSON.parse(response.text), trackId, listing.title ?? "Application", targetName, reviewOnly);
       if (!parsed.length) continue;
-      if (reviewOnly) {
-        for (const item of parsed) item.canonicalUrl ??= listing.canonicalUrl;
+      for (const item of parsed) {
+        if (reviewOnly) item.canonicalUrl ??= listing.canonicalUrl;
+        Object.assign(item.sourceMetadata, { country, app_rating:listing.sourceMetadata.rating,
+          app_rating_count:listing.sourceMetadata.rating_count, downloads_lower_bound:null,
+          audience_measure:"rating-count-proxy" });
       }
       batches.push(parsed.slice(0, remaining));
       if (!reviewOnly) remaining = Math.max(0, remaining - parsed.length);
@@ -658,7 +678,7 @@ export async function collectAppleAppStore(
       if (review && reviews.length < reviewLimit) reviews.push(review);
     }
   }
-  return reviews;
+  return query.include_listings === true ? [...listings.slice(0, maxApps), ...reviews] : reviews;
 }
 
 export function parseHackerNewsPayload(payload: unknown, targetName: string): CollectedItem[] {
@@ -720,3 +740,4 @@ export async function collect(context: CollectionContext): Promise<CollectedItem
     default: throw new Error(`connector ${context.sourceTypeKey} is registered but not implemented by this service version`);
   }
 }
+
