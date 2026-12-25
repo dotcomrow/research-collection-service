@@ -205,3 +205,13 @@ test("category discovery recognizes public slug links but will only request cano
   assert.equal(calls.length,4);
   assert(calls.slice(2).every(url=>new URL(url).pathname==="/store/apps/details"));
 });
+
+
+test("scheduled review analysis can also preserve the current marketplace listing", async () => {
+ const result = await collectGooglePlay(task({package_id:"com.fixture.scheduler",include_listings:true,
+   review_limit:1,ai_extraction:{enabled:true,profile:"review-v1"}}), async url =>
+   ({text:url.endsWith("robots.txt") ? policy : detail("com.fixture.scheduler")}));
+ assert.equal(result.length,2);
+ assert.equal(result[0]?.sourceMetadata.record_kind,"listing");
+ assert.equal(result[1]?.sourceMetadata.record_kind,"review");
+});
