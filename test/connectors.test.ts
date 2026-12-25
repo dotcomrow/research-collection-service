@@ -96,3 +96,28 @@ test("public API responses support XML mapping and plain text", () => {
   assert.equal(plain.format, "text");
   assert.equal(plain.value, "unstructured research response");
 });
+
+
+test("Apple continuous reviews filter by rating-count proxy and retain listings and review metadata", async () => {
+  const { collectAppleAppStore } = await import("../src/connectors.js");
+  const calls: string[] = [];
+  const items = await collectAppleAppStore({
+    sourceTypeKey: "apple-app-store", queryText:"schedule", connectionConfiguration:{}, credentialValue:null,
+    queryDefinition:{min_rating_count:1000,max_rating:3.5,max_apps:5,review_limit:2,include_listings:true,ai_extraction:{enabled:true,profile:"review-v1"}},
+  }, async url => {
+    calls.push(url);
+    if (url.includes("/search?")) return {text:JSON.stringify({results:[
+      {trackId:42,trackName:"Qualifying",averageUserRating:2.5,userRatingCount:1200,trackViewUrl:"https://apps.apple.com/us/app/id42"},
+      {trackId:43,trackName:"Well liked",averageUserRating:4.7,userRatingCount:6000},
+      {trackId:44,trackName:"Unknown",averageUserRating:2.5},
+    ]})};
+    return {text:JSON.stringify({feed:{entry:[{id:{label:"r1"},content:{label:"Sync fails"}, "im:rating":{label:"1"}}]}})};
+  });
+  assert.equal(calls.length,2);
+  assert.match(calls[1]!, /id=42/);
+  assert.equal(items.length,2);
+  assert.equal(items[0]?.sourceMetadata.record_kind,"listing");
+  assert.equal(items[1]?.sourceMetadata.app_rating_count,1200);
+  assert.equal(items[1]?.sourceMetadata.downloads_lower_bound,null);
+  assert.equal(items[1]?.sourceMetadata.audience_measure,"rating-count-proxy");
+});
