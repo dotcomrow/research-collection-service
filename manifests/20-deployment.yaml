@@ -24,7 +24,7 @@ spec:
       annotations:
         linkerd.io/inject: "enabled"
         config.linkerd.io/skip-outbound-ports: "22"
-        platform.suncoast.systems/image-revision: "82c9ddfe73a144f5f49bf86438215c33cd88b42a"
+        platform.suncoast.systems/image-revision: "284fe74c0c2b43b9e163b693202b62ad993eaeef"
     spec:
       serviceAccountName: research-collection-service
       securityContext:
