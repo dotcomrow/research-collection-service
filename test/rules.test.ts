@@ -42,9 +42,12 @@ test("project policy rules are sent to Drools and preserved by fallback", async 
   try {
     globalThis.fetch = async (_input, init) => {
       requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const body = requestBody as { commands: [{ insert: { object: { "com.dotcomrow.rules.research.ResearchPolicyRequest": { requestId: string } } } }] };
+      const { requestId } = body.commands[0].insert.object["com.dotcomrow.rules.research.ResearchPolicyRequest"];
       return new Response(JSON.stringify({
         result: {
           "com.dotcomrow.rules.research.ResearchPolicyDecision": {
+            requestId,
             decisionPoint: "discovery-frontier",
             outcome: "PROCESS",
             ruleVersion: "project-policy-priority-source-v3",
